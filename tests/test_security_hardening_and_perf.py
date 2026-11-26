@@ -373,6 +373,15 @@ class TestSecurityHardeningAndPerf(unittest.TestCase):
         self.assertNotIn("__CLI_COMMAND__", forbidden)
         self.assertIn("ACCESS DENIED", forbidden)
 
+        # GateHTTPServer must NEVER call socket.getfqdn() during bind (prevents macOS mDNSResponder hangs)
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("server_bind must not call socket.getfqdn")):
+            httpd = gate_ui.GateHTTPServer(self.project, idle_timeout=10)
+            try:
+                self.assertEqual(httpd.server_name, "127.0.0.1")
+                self.assertGreater(httpd.server_port, 0)
+            finally:
+                httpd.server_close()
+
         # On real POSIX (macOS/Linux CI), verify owner-only 0o600/0o700 permissions!
         if os.name != "nt":
             sec_file = security.get_secret_file_path(self.project)

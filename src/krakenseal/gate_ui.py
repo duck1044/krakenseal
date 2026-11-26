@@ -16,6 +16,7 @@ import html
 import json
 import os
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -365,6 +366,13 @@ def _render_gate_html(context: dict[str, Any], token: str) -> str:
 class GateHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
+    def server_bind(self) -> None:
+        """Bind loopback socket directly without HTTPServer's slow socket.getfqdn() reverse-DNS lookup."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
     def __init__(self, project_root: Path, idle_timeout: int = IDLE_SHUTDOWN_SECONDS) -> None:
         self.project_root = project_root.resolve()
         self.idle_timeout = idle_timeout
@@ -584,15 +592,22 @@ def ensure_ui_server_running(project_root: Path, idle_timeout: int = IDLE_SHUTDO
         kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **kwargs)
-    # Intentionally detached daemon process: mark returncode to prevent noisy GC ResourceWarning
-    proc._child_created = False  # type: ignore[attr-defined]
 
     deadline = time.monotonic() + 12.0
     while time.monotonic() < deadline:
         port = get_running_ui_port(project_root)
         if port:
+            # Intentionally detached daemon process: avoid noisy GC ResourceWarning on exit
+            proc._child_created = False  # type: ignore[attr-defined]
             return port
+        rc = proc.poll()
+        if rc is not None:
+            port = get_running_ui_port(project_root)
+            if port:
+                return port
+            raise RuntimeError(f"Detached Gate UI server exited prematurely with code {rc}.")
         time.sleep(0.1)
+    proc._child_created = False  # type: ignore[attr-defined]
     raise RuntimeError("Failed to start detached Gate UI server within 12 seconds.")
 
 
