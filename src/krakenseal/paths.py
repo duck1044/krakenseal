@@ -294,10 +294,11 @@ def get_user_config_dir() -> Path:
     """Return user-private config directory outside the workspace."""
     override = os.environ.get(brand.env_var("HOME"))
     if override:
-        base = Path(override).expanduser().resolve()
+        base = Path(override).expanduser()
     else:
         base = Path.home() / brand.USER_CONFIG_DIR
     base.mkdir(parents=True, exist_ok=True)
+    base = base.resolve()
     set_owner_only_permissions(base, is_dir=True)
     return base
 
@@ -310,7 +311,7 @@ def get_shadow_base_dir() -> Path:
     """
     override = os.environ.get(brand.env_var("SHADOW_DIR"))
     if override:
-        base = Path(override).expanduser().resolve()
+        base = Path(override).expanduser()
     elif sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
@@ -326,6 +327,7 @@ def get_shadow_base_dir() -> Path:
         else:
             base = Path.home() / ".cache" / brand.APP_NAME / "shadows"
     base.mkdir(parents=True, exist_ok=True)
+    base = base.resolve()
     set_owner_only_permissions(base, is_dir=True)
     return base
 
@@ -349,9 +351,10 @@ def is_windows_store_python(exe_path: str) -> bool:
 
 
 def resolve_real_python() -> str:
-    """Return an absolute path to the active real Python interpreter."""
-    exe = str(Path(sys.executable).resolve())
-    if is_windows_store_python(exe):
+    """Return an absolute path to the active real Python interpreter without breaking POSIX venv symlinks."""
+    exe = os.path.abspath(sys.executable)
+    resolved = str(Path(sys.executable).resolve())
+    if is_windows_store_python(exe) or is_windows_store_python(resolved):
         raise RuntimeError(
             "Active Python points to the Windows Store stub. "
             "Install Python from python.org or via `uv` and retry."

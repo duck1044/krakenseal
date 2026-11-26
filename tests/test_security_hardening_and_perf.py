@@ -157,6 +157,7 @@ class TestSecurityHardeningAndPerf(unittest.TestCase):
             'python -B -c "print(1)"',
             'python -X utf8 -c "print(1)"',
             'python3 -u -c "import sys; sys.exit(0)"',
+            'python3.12 -c "print(1)"',
             'python -Bc "print(1)"',
             'node --no-warnings -e "console.log(1)"',
             'node --eval="1"',
@@ -216,6 +217,13 @@ class TestSecurityHardeningAndPerf(unittest.TestCase):
         self.assertEqual(hook_guard._resolve_model_window("claude-opus-4-1m"), 1_000_000)
         self.assertEqual(hook_guard._resolve_model_window("gpt-4o"), 128_000)
         self.assertEqual(hook_guard._resolve_model_window("auto"), 200_000)
+
+        # POSIX path regex matches macOS /var/folders/... paths containing '+'
+        mac_sample = 'cd "/var/folders/q0/w+abc123_def/T/tmp99/proj" && echo x'
+        self.assertIn(
+            "/var/folders/q0/w+abc123_def/T/tmp99/proj",
+            hook_guard.POSIX_PATH_RE.findall(mac_sample),
+        )
 
         # Shell write outside allowed_paths blocked during implementing
         disp = mcp_server.MCPDispatcher(default_root=self.project)

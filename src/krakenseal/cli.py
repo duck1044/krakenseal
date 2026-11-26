@@ -358,9 +358,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     project_root = Path(args.project).expanduser().resolve() if args.project else (find_project_root() or Path.cwd().resolve())
     checks: list[tuple[str, bool, str]] = []
 
-    # 1. Python interpreter
-    py_exe = str(Path(sys.executable).resolve())
-    py_ok = sys.version_info >= (3, 10) and not is_windows_store_python(py_exe)
+    # 1. Python interpreter (preserve POSIX venv symlinks via abspath, still detect Windows Store stubs)
+    py_exe = os.path.abspath(sys.executable)
+    py_resolved = str(Path(sys.executable).resolve())
+    py_ok = (
+        sys.version_info >= (3, 10)
+        and not is_windows_store_python(py_exe)
+        and not is_windows_store_python(py_resolved)
+    )
     checks.append(("Python >= 3.10 (non-stub)", py_ok, f"{sys.version.split()[0]} ({py_exe})"))
 
     # 2. UTF-8 check

@@ -508,11 +508,12 @@ class TestHookGuardDual(unittest.TestCase):
         self.assertEqual(p_curl.returncode, 2, f"Gate UI curl bypass leaked! stdout={p_curl.stdout}")
 
         # §4 HIGH: `execute_code` writing into guarded project OR reading secrets MUST BE BLOCKED!
+        evil_target = str(self.project / "evil.py")
         p_exec_proj = self._run_hook_subprocess(
             {
                 "hook_event_name": "pre_tool_call",
                 "tool_name": "execute_code",
-                "tool_input": {"code": f'open(r"{self.project}\\evil.py", "w").write("hack")'},
+                "tool_input": {"code": f'open(r"{evil_target}", "w").write("hack")'},
                 "session_id": "hermes-attack-4",
                 "cwd": outside_cwd,
                 "profile": "default",

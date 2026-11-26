@@ -557,8 +557,10 @@ def validate_verify_command(command: str) -> tuple[bool, str, list[str]]:
     if exe_name in DISALLOWED_VERIFY_BINARIES:
         return False, f"Verification command '{argv[0]}' is disallowed (shell or no-op).", []
 
-    # Reject trivial inline one-liners anywhere in interpreter flags (e.g. `python -B -c`, `python -X utf8 -c`, `node --no-warnings -e`)
-    if exe_name in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}:
+    # Reject trivial inline one-liners anywhere in interpreter flags (e.g. `python -B -c`, `python3.12 -X utf8 -c`, `node --no-warnings -e`)
+    if exe_name in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"} or re.fullmatch(
+        r"python3\.\d+(?:\.exe)?", exe_name
+    ):
         idx = 1
         while idx < len(argv):
             tok = argv[idx]

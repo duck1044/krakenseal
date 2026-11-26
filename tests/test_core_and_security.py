@@ -87,12 +87,14 @@ class TestCoreAndSecurity(unittest.TestCase):
                 os.environ, {"XDG_CACHE_HOME": str(self.base / "xdg")}
             ):
                 linux_dir = paths.get_shadow_base_dir()
+                self.assertEqual(linux_dir, linux_dir.resolve())
                 self.assertTrue(str(linux_dir).startswith(str((self.base / "xdg").resolve())))
 
             with mock.patch.object(paths.sys, "platform", "win32"), mock.patch.dict(
                 os.environ, {"LOCALAPPDATA": str(self.base / "win_local")}
             ):
                 win_dir = paths.get_shadow_base_dir()
+                self.assertEqual(win_dir, win_dir.resolve())
                 self.assertTrue(str(win_dir).startswith(str((self.base / "win_local").resolve())))
 
     def test_security_hmac_and_single_use_nonce(self) -> None:

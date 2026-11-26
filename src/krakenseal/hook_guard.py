@@ -135,7 +135,8 @@ SHELL_WRITE_TARGET_RES = (
 )
 
 WIN_PATH_RE = re.compile(r"""[A-Za-z]:[/\\][^"'`\s;|&<>]+""")
-POSIX_PATH_RE = re.compile(r"""(?<!:)/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*""")
+POSIX_PATH_RE = re.compile(r"""(?<!:)/(?:[A-Za-z0-9._+~@-]+/)+[A-Za-z0-9._+~@-]*""")
+QUOTED_ABS_PATH_RE = re.compile(r"""["']((?:[A-Za-z]:[/\\]|/)[^"'`\r\n]+)["']""")
 
 
 def _configure_utf8_stdio() -> None:
@@ -526,6 +527,23 @@ def _global_unconditional_guard(
                     f"('{marker}') is unconditionally blocked."
                 )
 
+        # Also resolve embedded paths inside shell/code commands to catch symlink (/var -> /private/var)
+        # and Windows 8.3 short-path (RUNNER~1) aliases to user secrets or shadow storage.
+        raw_blob = command_text + "\n" + "\n".join(all_arg_strings)
+        for pat in (QUOTED_ABS_PATH_RE, WIN_PATH_RE, POSIX_PATH_RE):
+            for match in pat.findall(raw_blob):
+                cleaned = match.rstrip(".,;:)]}'\"")
+                if _path_is_under(cleaned, user_cfg, base_cwd=cwd):
+                    return (
+                        f"Command/code targeting {brand.DISPLAY_NAME} user-private secrets directory "
+                        "is unconditionally blocked."
+                    )
+                if _path_is_under(cleaned, shadow_base, base_cwd=cwd):
+                    return (
+                        f"Command/code targeting {brand.DISPLAY_NAME} isolated Time Machine shadow store "
+                        "is unconditionally blocked."
+                    )
+
         cli_cmd = re.escape(brand.CLI_COMMAND.lower())
         pkg_name = re.escape(brand.PACKAGE_NAME.lower())
         human_cli_re = re.compile(
@@ -597,9 +615,9 @@ def _resolve_project_root_with_cross_cwd(
                 if (get_state_dir(ws) / "project.json").is_file():
                     return ws
 
-        # 2. Extract embedded absolute paths from command/code text and test via find_project_root
+        # 2. Extract embedded absolute paths (including quoted paths with spaces/Arabic/+) and test via find_project_root
         if tool_name in (SHELL_TOOLS | CODE_EXEC_TOOLS | FILE_WRITE_TOOLS | DELEGATE_TOOLS):
-            for pat in (WIN_PATH_RE, POSIX_PATH_RE):
+            for pat in (QUOTED_ABS_PATH_RE, WIN_PATH_RE, POSIX_PATH_RE):
                 for match in pat.findall(scan_blob):
                     cleaned = match.rstrip(".,;:)]}'\"")
                     found = find_project_root(cleaned)

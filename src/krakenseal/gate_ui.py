@@ -587,13 +587,13 @@ def ensure_ui_server_running(project_root: Path, idle_timeout: int = IDLE_SHUTDO
     # Intentionally detached daemon process: mark returncode to prevent noisy GC ResourceWarning
     proc._child_created = False  # type: ignore[attr-defined]
 
-    deadline = time.monotonic() + 6.0
+    deadline = time.monotonic() + 12.0
     while time.monotonic() < deadline:
         port = get_running_ui_port(project_root)
         if port:
             return port
         time.sleep(0.1)
-    raise RuntimeError("Failed to start detached Gate UI server within 6 seconds.")
+    raise RuntimeError("Failed to start detached Gate UI server within 12 seconds.")
 
 
 def stop_ui_server(project_root: Path) -> bool:
