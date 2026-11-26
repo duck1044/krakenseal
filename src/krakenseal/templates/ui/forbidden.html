@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>__DISPLAY_NAME__ — Clearance Denied</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Courier New", Courier, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: radial-gradient(circle at 50% 25%, #2a2119 0%, #140f0c 100%);
+    color: #241d17; display:flex; align-items:center; justify-content:center;
+    min-height:100vh; margin:0; padding:24px;
+  }
+  .dossier-lock {
+    max-width:540px; width:100%;
+    background: linear-gradient(155deg, #e5d8bd 0%, #d4c3a1 55%, #c4af88 100%);
+    border: 2px solid #9e8863; border-radius: 6px; padding: 32px 28px;
+    box-shadow: 0 26px 60px rgba(0,0,0,.62), inset 0 0 40px rgba(105,78,42,.22);
+    text-align: center;
+  }
+  .stamp {
+    display: inline-block; padding: 8px 22px; margin-bottom: 18px;
+    border: 4px solid #8f1d18; color: #8f1d18; font-weight: 900; font-size: 22px;
+    letter-spacing: 3px; text-transform: uppercase; transform: rotate(-3deg);
+    box-shadow: inset 0 0 0 2px rgba(143,29,24,.35);
+    opacity: .92;
+  }
+  p { color:#352b22; line-height:1.7; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; }
+  code {
+    background: rgba(36,29,23,.1); border: 1px dashed #8a7452;
+    padding: 4px 10px; border-radius: 4px; color: #7c1814; font-weight: 700;
+  }
+</style>
+</head>
+<body>
+  <div class="dossier-lock">
+    <div class="stamp">ACCESS DENIED</div>
+    <p>This classified <strong>__DISPLAY_NAME__</strong> dossier requires a valid single-use human clearance token stored outside your workspace.</p>
+    <p dir="rtl">هذا الملف السري يتطلب رمز تصريح بشري صالحًا لمرة واحدة. افتحه من الطرفية بالأمر:</p>
+    <p><code>__CLI_COMMAND__ ui</code></p>
+  </div>
+</body>
+</html>

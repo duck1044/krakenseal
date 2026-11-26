@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>__DISPLAY_NAME__ — TOP SECRET Dossier</title>
+<style>
+__GATE_CSS__
+</style>
+</head>
+<body>
+<svg class="grain-svg" aria-hidden="true">
+  <filter id="vintagePaperGrain">
+    <feTurbulence type="fractalNoise" baseFrequency="0.78" numOctaves="3" stitchTiles="stitch" />
+    <feColorMatrix type="saturate" values="0" />
+  </filter>
+</svg>
+
+<div class="stage">
+  <div class="folder-tab-row">
+    <div class="manila-tab">
+      <span class="tab-dot"></span>
+      <span id="brandName"></span>
+      <span>//</span>
+      <span id="workspacePill"></span>
+    </div>
+    <div class="tab-controls">
+      <button class="cover-replay-btn" id="btnReplayCover" onclick="replayCover()" title="Replay cover">📁</button>
+      <div class="toggle-group" title="User-controlled view mode">
+        <button class="toggle-btn" id="btnSimple" onclick="setDetailMode('simple')"></button>
+        <button class="toggle-btn" id="btnTech" onclick="setDetailMode('technical')"></button>
+      </div>
+      <div class="toggle-group" title="Language">
+        <button class="toggle-btn" id="btnAr" onclick="setLang('ar')">العربية</button>
+        <button class="toggle-btn" id="btnEn" onclick="setLang('en')">English</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="folder-shell" id="folderShell">
+    <div class="dossier-cover" id="dossierCover" onclick="openCover()">
+      <div class="cover-pencil" id="coverRef"></div>
+      <div class="cover-stamp-box">
+        <div class="cover-stamp-title">TOP SECRET</div>
+      </div>
+      <div class="cover-stamp-sub" id="coverSub"></div>
+      <div class="cover-hint" id="coverHint"></div>
+    </div>
+
+    <div class="paper-sheet" id="paperSheet">
+      <div class="paperclip" aria-hidden="true"></div>
+      <div class="decision-stamp-overlay" id="decisionStamp">
+        <div class="decision-stamp-mark" id="decisionStampMark"></div>
+      </div>
+      <div id="mainContent"></div>
+      <div id="resultBanner" class="banner"></div>
+      <footer class="dossier-footer" dir="ltr">
+        __DISPLAY_NAME__ v__VERSION__ &middot; Created by <strong>__AUTHOR_NAME__</strong>
+        &middot; <a href="__GITHUB_URL__" target="_blank" rel="noopener noreferrer">GitHub @__AUTHOR_GITHUB__</a>
+        &middot; <a href="__X_URL__" target="_blank" rel="noopener noreferrer">X @__AUTHOR_X__</a>
+      </footer>
+    </div>
+  </div>
+</div>
+
+<script>
+const CTX = __CTX_JSON__;
+const TOKEN = __TOKEN_JSON__;
+__GATE_JS__
+</script>
+</body>
+</html>

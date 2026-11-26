@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "krakenseal"
+version = "1.0.1"
+description = "Local cross-platform AI Oceanic Crew gatekeeper, Evidence Court, and Time Machine for Google Antigravity, Claude Code, and Hermes Agent."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Ahmed Al-Rashidi (duck1044)"},
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/duck1044/krakenseal"
+Repository = "https://github.com/duck1044/krakenseal"
+Issues = "https://github.com/duck1044/krakenseal/issues"
+X = "https://x.com/duck_1044"
+
+[project.scripts]
+krakenseal = "krakenseal.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+krakenseal = ["templates/*.md", "templates/ui/*"]

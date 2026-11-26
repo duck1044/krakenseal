@@ -1,0 +1,29 @@
+# Python packaging & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local AI workspace configs & runtime state (keep the krakenseal repo itself unhooked)
+.krakenseal/
+.redstamp/
+.ai-desk/
+.agents/
+.claude/
+.mcp.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.bak
+
+# Private founder handoff notes (do not publish to public GitHub)
+HANDOFF_START_BUILDING.md
