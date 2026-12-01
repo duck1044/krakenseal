@@ -19,14 +19,18 @@ from typing import Any
 from .paths import (
     atomic_write_json,
     get_state_dir,
-    is_windows_store_python,
     matches_allowed_path,
     read_json,
     utc_now,
 )
-from .security import sha256_file, sign_payload, verify_payload
+from .security import sha256_file, sha256_json, sign_payload, verify_payload
 from .state import load_state, record_court_outcome
 from .timemachine import DiffResult, TimeMachine
+from .verification import (
+    resolve_executable_argv,
+    run_optional_language_syntax_check,
+    run_structured_verification_command,
+)
 
 SHELL_METACHARS = ("||", "&&", ";", "|", ">", "<", "`", "$(", "\n", "\r")
 
@@ -493,15 +497,42 @@ def _inspect_web_file(
     return findings
 
 
+def _count_python_ast_assertions(source_text: str) -> int | None:
+    """Count real (non-trivial) Python AST assertions across source_text, or None on syntax error."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+    count = 0
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.Assert):
+            if not _is_trivial_assert(sub):
+                count += 1
+        elif isinstance(sub, ast.Call):
+            fn = sub.func
+            helper_name = ""
+            if isinstance(fn, ast.Name) and fn.id in ASSERTION_HELPER_NAMES:
+                helper_name = fn.id
+            elif isinstance(fn, ast.Attribute) and fn.attr in ASSERTION_HELPER_NAMES:
+                helper_name = fn.attr
+            if helper_name and not _is_trivial_assertion_call(sub, helper_name):
+                count += 1
+    return count
+
+
 def _inspect_test_tampering(
     rel_posix: str,
     added_lines: list[str],
     removed_lines: list[str],
-) -> list[dict[str, Any]]:
-    """Detect newly skipped tests or deleted assertions in test files."""
+    *,
+    old_py_source: str | None = None,
+    new_py_source: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detect newly skipped tests or deleted assertions (AST-exact for Python, warning for non-Python)."""
     if not is_test_file(rel_posix):
-        return []
+        return [], []
     findings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     for line in added_lines:
         if PY_SKIP_RE.search(line):
             findings.append(
@@ -512,21 +543,52 @@ def _inspect_test_tampering(
                     "message": f"Added skip/xfail marker in test file: {line.strip()[:80]}",
                 }
             )
+
+    if rel_posix.lower().endswith(".py") and old_py_source is not None and new_py_source is not None:
+        old_cnt = _count_python_ast_assertions(old_py_source)
+        new_cnt = _count_python_ast_assertions(new_py_source)
+        if old_cnt is not None and new_cnt is not None and new_cnt < old_cnt:
+            findings.append(
+                {
+                    "code": "ASSERTIONS_DELETED",
+                    "file": rel_posix,
+                    "line": 0,
+                    "message": (
+                        f"Net Python AST assertions decreased in '{rel_posix}' "
+                        f"({old_cnt} before vs {new_cnt} after)."
+                    ),
+                }
+            )
+        return findings, warnings
+
     removed_asserts = sum(1 for ln in removed_lines if TEST_ASSERT_LINE_RE.search(ln))
     added_asserts = sum(1 for ln in added_lines if TEST_ASSERT_LINE_RE.search(ln))
     if removed_asserts > added_asserts:
-        findings.append(
-            {
-                "code": "ASSERTIONS_DELETED",
-                "file": rel_posix,
-                "line": 0,
-                "message": (
-                    f"Net test assertions decreased in '{rel_posix}' "
-                    f"({removed_asserts} removed vs {added_asserts} added)."
-                ),
-            }
-        )
-    return findings
+        if rel_posix.lower().endswith(".py"):
+            findings.append(
+                {
+                    "code": "ASSERTIONS_DELETED",
+                    "file": rel_posix,
+                    "line": 0,
+                    "message": (
+                        f"Net test assertions decreased in '{rel_posix}' "
+                        f"({removed_asserts} removed vs {added_asserts} added)."
+                    ),
+                }
+            )
+        else:
+            warnings.append(
+                {
+                    "code": "ASSERTION_COUNT_WARNING",
+                    "file": rel_posix,
+                    "line": 0,
+                    "message": (
+                        f"Heuristic warning: assertion-like lines decreased in '{rel_posix}' "
+                        f"({removed_asserts} removed vs {added_asserts} added). Reviewer should inspect."
+                    ),
+                }
+            )
+    return findings, warnings
 
 
 def validate_verify_command(command: str) -> tuple[bool, str, list[str]]:
@@ -591,45 +653,8 @@ def validate_verify_command(command: str) -> tuple[bool, str, list[str]]:
 
 
 def _resolve_argv(argv: list[str]) -> list[str]:
-    """Resolve executable cross-platform (handling Windows .cmd/.exe and Store Python stub)."""
-    head = argv[0]
-    head_name = Path(head).name.lower()
-    if head_name in {"python", "python.exe", "python3", "python3.exe"}:
-        resolved = shutil.which(head)
-        if not resolved or is_windows_store_python(resolved):
-            return [sys.executable, *argv[1:]]
-        return [resolved, *argv[1:]]
-
-    if head_name in {"pytest", "pytest.exe"}:
-        resolved = shutil.which(head)
-        if resolved:
-            return [resolved, *argv[1:]]
-        if importlib.util.find_spec("pytest") is not None:
-            return [sys.executable, "-m", "pytest", *argv[1:]]
-        return argv
-
-    resolved = shutil.which(head)
-    if resolved:
-        return [resolved, *argv[1:]]
-    return argv
-
-
-def _extract_test_count(output: str) -> int | None:
-    patterns = [
-        re.compile(r"Ran\s+(\d+)\s+test", re.I),
-        re.compile(r"(\d+)\s+passed\b", re.I),
-        re.compile(r"Tests:\s+.*?(\d+)\s+passed", re.I),
-        re.compile(r"(\d+)\s+passing\b", re.I),
-        re.compile(r"test\s+result:\s+ok\.\s+(\d+)\s+passed", re.I),
-    ]
-    for pat in patterns:
-        m = pat.search(output)
-        if m:
-            return int(m.group(1))
-    go_passes = re.findall(r"^---\s+PASS:\s+", output, re.MULTILINE)
-    if go_passes:
-        return len(go_passes)
-    return None
+    """Resolve executable cross-platform (delegates to verification.resolve_executable_argv)."""
+    return resolve_executable_argv(argv)
 
 
 def _run_locked_command(project_root: Path, command: str, timeout: int = 120) -> dict[str, Any]:
@@ -637,73 +662,49 @@ def _run_locked_command(project_root: Path, command: str, timeout: int = 120) ->
     if not ok:
         return {
             "command": command,
+            "adapter": "invalid",
+            "kind": "INVALID_COMMAND",
             "ok": False,
             "exit_code": -2,
             "zero_tests": False,
-            "tests_detected": None,
+            "tests_detected": 0,
+            "skipped_tests": 0,
             "error": reason,
             "stdout": "",
             "stderr": reason,
         }
+    return run_structured_verification_command(project_root, command, argv, timeout=timeout)
 
-    resolved_argv = _resolve_argv(argv)
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
 
-    try:
-        proc = subprocess.run(
-            resolved_argv,
-            cwd=str(project_root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            shell=False,
-            timeout=timeout,
-            env=env,
-        )
-    except FileNotFoundError:
-        return {
-            "command": command,
-            "ok": False,
-            "exit_code": 127,
-            "zero_tests": False,
-            "tests_detected": None,
-            "error": f"Executable not found: {resolved_argv[0]}",
-            "stdout": "",
-            "stderr": f"Executable not found: {resolved_argv[0]}",
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "command": command,
-            "ok": False,
-            "exit_code": 124,
-            "zero_tests": False,
-            "tests_detected": None,
-            "error": f"Command timed out after {timeout}s.",
-            "stdout": "",
-            "stderr": f"Timed out after {timeout}s.",
-        }
-
-    stdout = proc.stdout.decode("utf-8", errors="replace")
-    stderr = proc.stderr.decode("utf-8", errors="replace")
-    combined = f"{stdout}\n{stderr}"
-    cmd_lower = command.lower()
-    is_pytest = "pytest" in cmd_lower
-    is_unittest_zero = "unittest" in cmd_lower and "Ran 0 tests" in combined
-    zero_tests = (is_pytest and proc.returncode == 5) or is_unittest_zero
-    tests_detected = _extract_test_count(combined)
-
-    return {
-        "command": command,
-        "ok": proc.returncode == 0 and not zero_tests,
-        "exit_code": proc.returncode,
-        "zero_tests": zero_tests,
-        "tests_detected": tests_detected,
-        "error": "" if proc.returncode == 0 else f"Exited with code {proc.returncode}",
-        "stdout": stdout[-4000:],
-        "stderr": stderr[-4000:],
-    }
+def _check_missing_deliverables(project_root: Path, deliverables: list[str]) -> list[dict[str, Any]]:
+    missing: list[dict[str, Any]] = []
+    for deliv in deliverables:
+        clean = deliv.strip().replace("\\", "/").lstrip("./")
+        if not clean:
+            continue
+        if any(ch in clean for ch in ("*", "?", "[")):
+            matched = [p for p in project_root.glob(clean) if p.is_file()]
+            if not matched:
+                missing.append(
+                    {
+                        "code": "MISSING_DELIVERABLE",
+                        "file": clean,
+                        "line": 0,
+                        "message": f"Required deliverable pattern '{clean}' matched zero files.",
+                    }
+                )
+        else:
+            full = project_root / Path(clean)
+            if not full.is_file():
+                missing.append(
+                    {
+                        "code": "MISSING_DELIVERABLE",
+                        "file": clean,
+                        "line": 0,
+                        "message": f"Required deliverable file '{clean}' does not exist.",
+                    }
+                )
+    return missing
 
 
 def last_court_path(project_root: Path) -> Path:
@@ -719,7 +720,7 @@ def run_evidence_court(
     project_root = project_root.resolve()
     state = load_state(project_root)
     plan = state.get("active_plan") or {}
-    snapshot_id = state.get("task_snapshot_id") or state.get("latest_snapshot_id")
+    snapshot_id = state.get("plan_baseline_snapshot_id") or state.get("task_snapshot_id")
     if not snapshot_id:
         raise ValueError("No pre-task Time Machine snapshot found. Call `start_task` first.")
 
@@ -731,6 +732,11 @@ def run_evidence_court(
     diff: DiffResult = tm.diff_since(str(snapshot_id))
 
     findings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    language_checks: dict[str, str] = {}
+
+    # 0. Required Deliverables Completeness Check
+    findings.extend(_check_missing_deliverables(project_root, deliverables))
 
     # 1. Scope Creep Check
     out_of_scope: list[str] = []
@@ -746,7 +752,7 @@ def run_evidence_court(
                 }
             )
 
-    # 2. Diff-Only Anti-Cheat & Syntax Checks
+    # 2. Diff-Only Anti-Cheat & Honest Language Syntax Checks
     syntax_checked_files: list[str] = []
     for rel in sorted(set(diff.added) | set(diff.modified)):
         full = project_root / Path(rel)
@@ -761,18 +767,38 @@ def run_evidence_court(
             if not added_nums and rel in diff.added:
                 added_nums = set(range(1, len(text.splitlines()) + 1))
             syntax_checked_files.append(rel)
+            language_checks[rel] = "python_ast_checked"
             findings.extend(_inspect_python_file(rel, text, added_nums))
-            findings.extend(_inspect_test_tampering(rel, added_lines, removed_lines))
-        elif suffix in WEB_COMMENT_EXTENSIONS:
+            old_py = tm.read_snapshot_text(str(snapshot_id), rel) if (rel in diff.modified and is_test_file(rel)) else None
+            t_findings, t_warns = _inspect_test_tampering(
+                rel,
+                added_lines,
+                removed_lines,
+                old_py_source=old_py,
+                new_py_source=text if old_py is not None else None,
+            )
+            findings.extend(t_findings)
+            warnings.extend(t_warns)
+        elif suffix in WEB_COMMENT_EXTENSIONS or suffix == ".dart":
             web_text = full.read_text(encoding="utf-8", errors="replace")
             if not added_nums and rel in diff.added:
                 added_nums = set(range(1, len(web_text.splitlines()) + 1))
-            findings.extend(_inspect_web_file(rel, web_text, added_nums, added_lines))
-            findings.extend(_inspect_test_tampering(rel, added_lines, removed_lines))
+            if suffix in WEB_COMMENT_EXTENSIONS:
+                findings.extend(_inspect_web_file(rel, web_text, added_nums, added_lines))
+            lang_status, syntax_err = run_optional_language_syntax_check(project_root, rel)
+            language_checks[rel] = lang_status
+            if lang_status == "checked":
+                syntax_checked_files.append(rel)
+            if syntax_err is not None:
+                findings.append(syntax_err)
+            t_findings, t_warns = _inspect_test_tampering(rel, added_lines, removed_lines)
+            findings.extend(t_findings)
+            warnings.extend(t_warns)
         elif suffix == ".json":
             try:
                 json.loads(full.read_text(encoding="utf-8"))
                 syntax_checked_files.append(rel)
+                language_checks[rel] = "json_checked"
             except (OSError, json.JSONDecodeError) as exc:
                 findings.append(
                     {
@@ -795,18 +821,21 @@ def run_evidence_court(
                 }
             )
 
-    # 3. Locked Command Execution
+    # 3. Locked Structured Command Execution
     command_results: list[dict[str, Any]] = []
     any_cmd_failed = False
     all_zero_tests = len(verify_commands) == 0
     zero_tests_seen = len(verify_commands) == 0
     total_tests_detected = 0
+    custom_cmds_passed = 0
 
     for cmd in verify_commands:
         res = _run_locked_command(project_root, cmd)
         command_results.append(res)
         if res.get("tests_detected"):
             total_tests_detected += int(res["tests_detected"])
+        if res.get("kind") == "CUSTOM_CMD_PASSED":
+            custom_cmds_passed += 1
         if res.get("zero_tests"):
             zero_tests_seen = True
         elif not res.get("ok"):
@@ -815,17 +844,24 @@ def run_evidence_court(
         else:
             all_zero_tests = False
 
-    # 4. Determine Honest Verdict (NEVER return PASS when 0 automated tests actually ran!)
+    # 4. Determine Honest Verdict (NEVER return PASS unless structured test runners executed >0 tests!)
     if findings or any_cmd_failed:
         verdict = "FAIL"
+        evidence_kind = "FAILED"
     elif all_zero_tests or zero_tests_seen or total_tests_detected == 0:
         verdict = "SYNTAX_ONLY"
+        evidence_kind = "CUSTOM_CMD_PASSED" if custom_cmds_passed > 0 else "SYNTAX_ONLY"
     else:
         verdict = "PASS"
+        evidence_kind = "STRUCTURED_TESTS"
 
     # 5. Compute SHA-256 Fingerprints for TOCTOU Protection
     file_hashes: dict[str, str] = {}
-    candidate_paths = set(diff.added) | set(diff.modified) | set(deliverables)
+    candidate_paths = set(diff.added) | set(diff.modified)
+    for d in deliverables:
+        clean_d = d.strip().replace("\\", "/").lstrip("./")
+        if clean_d and not any(ch in clean_d for ch in ("*", "?", "[")):
+            candidate_paths.add(clean_d)
     for rel in sorted(candidate_paths):
         full = project_root / Path(rel)
         if full.is_file():
@@ -833,6 +869,7 @@ def run_evidence_court(
 
     receipt_body = {
         "verdict": verdict,
+        "evidence_kind": evidence_kind,
         "snapshot_id": str(snapshot_id),
         "plan_sha256": plan.get("plan_sha256"),
         "changed_files": {
@@ -842,12 +879,17 @@ def run_evidence_court(
         },
         "out_of_scope": out_of_scope,
         "findings": findings,
+        "warnings": warnings,
+        "language_checks": language_checks,
         "command_results": command_results,
         "tests_detected": total_tests_detected,
+        "custom_commands_passed": custom_cmds_passed,
         "syntax_checked_files": syntax_checked_files,
         "file_hashes": file_hashes,
         "timestamp": utc_now(),
     }
+    receipt_sha256 = sha256_json(receipt_body)
+    receipt_body["court_sha256"] = receipt_sha256
     signature = sign_payload(project_root, receipt_body)
     envelope = {"payload": receipt_body, "hmac_sha256": signature}
     atomic_write_json(last_court_path(project_root), envelope)
@@ -857,28 +899,40 @@ def run_evidence_court(
         verdict,
         {
             "verdict": verdict,
+            "evidence_kind": evidence_kind,
+            "court_sha256": receipt_sha256,
             "findings_count": len(findings),
+            "warnings_count": len(warnings),
             "tests_detected": total_tests_detected,
+            "custom_commands_passed": custom_cmds_passed,
             "changed_count": len(diff.all_changed),
             "timestamp": receipt_body["timestamp"],
         },
+        findings=findings,
+        changed_files=diff.all_changed,
     )
 
     return {
         "verdict": verdict,
+        "evidence_kind": evidence_kind,
+        "court_sha256": receipt_sha256,
         "consecutive_failures": updated_state["consecutive_failures"],
+        "fixer_attempts": updated_state.get("fixer_attempts", 0),
         "halted_3_strikes": updated_state["phase"] == "halted_3_strikes",
         "findings": findings,
+        "warnings": warnings,
+        "language_checks": language_checks,
         "command_results": command_results,
         "changed_files": receipt_body["changed_files"],
         "tests_detected": total_tests_detected,
+        "custom_commands_passed": custom_cmds_passed,
         "file_hashes_count": len(file_hashes),
         "timestamp": receipt_body["timestamp"],
     }
 
 
 def verify_toctou(project_root: Path) -> tuple[bool, str, dict[str, Any] | None]:
-    """Re-verify signed court receipt and every recorded file SHA-256 hash."""
+    """Re-verify signed court receipt, deliverables, file SHA-256 hashes, and exact 3-set diff equality."""
     project_root = project_root.resolve()
     envelope = read_json(last_court_path(project_root))
     if not isinstance(envelope, dict):
@@ -899,6 +953,12 @@ def verify_toctou(project_root: Path) -> tuple[bool, str, dict[str, Any] | None]
     if active_plan.get("plan_sha256") and payload.get("plan_sha256") != active_plan.get("plan_sha256"):
         return False, "Court receipt does not match the active plan hash.", payload
 
+    # Re-verify required deliverables still exist
+    deliverables = list(active_plan.get("deliverables") or [])
+    missing_deliv = _check_missing_deliverables(project_root, deliverables)
+    if missing_deliv:
+        return False, f"MISSING_DELIVERABLE: {missing_deliv[0]['message']}", payload
+
     recorded_hashes: dict[str, str] = payload.get("file_hashes") or {}
     for rel, expected_hash in recorded_hashes.items():
         full = project_root / Path(rel)
@@ -908,21 +968,47 @@ def verify_toctou(project_root: Path) -> tuple[bool, str, dict[str, Any] | None]
         if actual_hash != expected_hash:
             return False, f"TOCTOU_TAMPERING_DETECTED: File '{rel}' changed after run_court.", payload
 
-    # Also ensure no brand-new unverified files were created after run_court
+    # Exact 3-set comparison (added, modified, deleted) against baseline snapshot
+    expected_baseline = state.get("plan_baseline_snapshot_id") or state.get("task_snapshot_id")
     snapshot_id = payload.get("snapshot_id")
+    if expected_baseline and snapshot_id and str(snapshot_id) != str(expected_baseline):
+        return (
+            False,
+            f"TOCTOU_TAMPERING_DETECTED: Court receipt snapshot '{snapshot_id}' does not match plan baseline '{expected_baseline}'.",
+            payload,
+        )
     if snapshot_id:
         try:
             tm = TimeMachine(project_root)
             live_diff = tm.diff_since(str(snapshot_id))
-            recorded_changed = set((payload.get("changed_files") or {}).get("added") or []) | set(
-                (payload.get("changed_files") or {}).get("modified") or []
-            )
-            current_changed = set(live_diff.added) | set(live_diff.modified)
-            new_unverified = sorted(current_changed - recorded_changed)
-            if new_unverified:
+            rec_cf = payload.get("changed_files") or {}
+            rec_added = set(rec_cf.get("added") or [])
+            rec_modified = set(rec_cf.get("modified") or [])
+            rec_deleted = set(rec_cf.get("deleted") or [])
+
+            live_added = set(live_diff.added)
+            live_modified = set(live_diff.modified)
+            live_deleted = set(live_diff.deleted)
+
+            if live_added != rec_added:
+                diff_items = sorted(live_added ^ rec_added)
                 return (
                     False,
-                    f"TOCTOU_TAMPERING_DETECTED: New files modified/added after run_court: {new_unverified}",
+                    f"TOCTOU_TAMPERING_DETECTED: Added file set changed after run_court: {diff_items}",
+                    payload,
+                )
+            if live_modified != rec_modified:
+                diff_items = sorted(live_modified ^ rec_modified)
+                return (
+                    False,
+                    f"TOCTOU_TAMPERING_DETECTED: Modified file set changed after run_court: {diff_items}",
+                    payload,
+                )
+            if live_deleted != rec_deleted:
+                diff_items = sorted(live_deleted ^ rec_deleted)
+                return (
+                    False,
+                    f"TOCTOU_TAMPERING_DETECTED: Deleted file set changed after run_court (post-court delete or restore): {diff_items}",
                     payload,
                 )
         except Exception as exc:

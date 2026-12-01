@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import brand
 from .passport import write_passport
@@ -21,6 +21,7 @@ from .security import ensure_project_secret, sha256_json
 
 PHASES = (
     "planning",
+    "awaiting_plan_audit",
     "awaiting_approval",
     "plan_approved",
     "implementing",
@@ -70,6 +71,8 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "tech_desc_en": "Chief intake & founder-proxy orchestrator (read-only): captures scope, budget, project domain, and concurrency limits, proposes hashed plans, and verifies delivery.",
         "tier": "core",
         "model_tier": "frontier",
+        "enforcement_kind": "code_enforced",
+        "conditional": False,
         "read_only": True,
         "fresh_context_required": False,
         "required": True,
@@ -83,17 +86,19 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "title": "Blue Whale (Executive Director)",
         "name_ar": "الحوت الأزرق — المدير التنفيذي",
         "name_en": "Blue Whale — Executive Director",
-        "simple_desc_ar": "يحمل أقوى عقل لإدارة التنفيذ وتوزيع المهام على الفريق ومتابعة التقارير وحسم القرارات الصعبة.",
-        "simple_desc_en": "Carries the strongest reasoning model to direct execution, assign crew tasks, review audit reports, and decide escalations.",
-        "tech_desc_ar": "المدير التنفيذي بأقوى نموذج استدلال (قراءة فقط): ينسّق القروش وقرش الحوت والروبيان ويقرر التصعيد لحوت الأوركا أو الحيتان القديمة.",
-        "tech_desc_en": "Frontier-tier executive coordinator (read-only): orchestrates Sharks, Whale Shark, and Shrimp relays; dispatches Orca or Ancient Whale quorum.",
+        "simple_desc_ar": "دور تنسيقي بالبرومبت (قراءة فقط) لإدارة توزيع المهام على الفريق ومتابعة التقارير واقتراح التصعيد، مع فحص اختياري لخريطة التبعيات.",
+        "simple_desc_en": "Read-only prompt coordination director guiding task distribution, audit review, and escalations, with optional dependency-map validation.",
+        "tech_desc_ar": "دور تنسيق قيادي بالبرومبت (قراءة فقط + أداة فحص خريطة تبعيات اختيارية submit_execution_map لمنع الدورات وتضارب الكتابة المتوازية).",
+        "tech_desc_en": "Read-only prompt-level executive coordinator (+ optional programmatic submit_execution_map validator for cycle-free, disjoint parallel scopes).",
         "tier": "core",
         "model_tier": "frontier",
+        "enforcement_kind": "prompt_coordination",
+        "conditional": False,
         "read_only": True,
         "fresh_context_required": False,
         "required": False,
         "default_count": 1,
-        "description": "Executive Director with frontier reasoning: orchestrates crew execution and escalations.",
+        "description": "Read-only prompt-level executive coordinator with optional execution-map scope & cycle verification.",
     },
     "orca": {
         "order": 2,
@@ -108,6 +113,8 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "tech_desc_en": "Frontier-grade scoped implementer/escalator (fresh context required): solves complex bottlenecks and handles automatic post-3-strike escalations.",
         "tier": "specialist",
         "model_tier": "frontier",
+        "enforcement_kind": "code_enforced",
+        "conditional": True,
         "read_only": False,
         "fresh_context_required": True,
         "required": False,
@@ -123,10 +130,12 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "name_en": "Sharks — Implementers",
         "simple_desc_ar": "فريق البناء السريع الذي يكتب الكود وينفّذ الخطة المعتمدة بدقة داخل الملفات المسموح بها فقط.",
         "simple_desc_en": "Fast execution crew that builds features and real tests strictly inside your approved files.",
-        "tech_desc_ar": "فريق التنفيذ البرمجي (تعديل ضمن allowed_paths فقط): يكتب كودًا كاملاً واختبارات حقيقية بلا دوال فارغة، ويتوسع حسب عدد الوكلاء.",
-        "tech_desc_en": "Primary implementation crew (scoped write within allowed_paths): writes production code and real tests with zero stubs; scales with agent_limit.",
+        "tech_desc_ar": "فريق التنفيذ البرمجي (تعديل ضمن allowed_paths فقط): يكتب كودًا كاملاً واختبارات حقيقية بلا دوال فارغة، ويتوسع حسب حد التفويض.",
+        "tech_desc_en": "Primary implementation crew (scoped write within allowed_paths): writes production code and real tests with zero stubs.",
         "tier": "core",
         "model_tier": "standard",
+        "enforcement_kind": "code_enforced",
+        "conditional": False,
         "read_only": False,
         "fresh_context_required": False,
         "required": False,
@@ -140,12 +149,14 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "title": "Whale Shark (Independent Reviewer)",
         "name_ar": "قرش الحوت — المراجع",
         "name_en": "Whale Shark — Reviewer",
-        "simple_desc_ar": "يملك عقلاً أقوى من القروش، يراجع شغلهم بدقة دون لمس الملفات ويبلّغ المدير الحوت الأزرق بكل خطأ.",
-        "simple_desc_en": "Stronger model than Sharks; audits their code read-only without touching files and reports every issue to Blue Whale.",
-        "tech_desc_ar": "مراجع مستقل بنموذج أقوى من القروش (قراءة فقط + سياق نظيف): يدقّق الفروقات والاختبارات ويتأكد من إصلاحات القرش الأزرق قبل التسليم.",
-        "tech_desc_en": "Higher-tier read-only auditor (fresh context required): audits Sharks diffs & tests, reports defects to Blue Whale, and re-verifies Blue Shark fixes.",
+        "simple_desc_ar": "يراجع شغل القروش من جلسة مستقلة دون لمس الملفات، ويوقّع تقرير مراجعة رسمي مرتبط بآخر محكمة.",
+        "simple_desc_en": "Audits Sharks' code read-only from an independent session and submits a signed review bound to the latest Court receipt.",
+        "tech_desc_ar": "مراجع مستقل (قراءة فقط + سياق نظيف مفروض بتذكرة الجلسة): يقدّم تقرير submit_review موقّع ومربوط ببصمة آخر محكمة.",
+        "tech_desc_en": "Independent read-only auditor (fresh session verified via Hook Ticket): submits signed submit_review bound to the latest Court receipt.",
         "tier": "core",
         "model_tier": "strong",
+        "enforcement_kind": "code_enforced",
+        "conditional": False,
         "read_only": True,
         "fresh_context_required": True,
         "required": False,
@@ -159,12 +170,14 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "title": "Blue Shark (Fixer — Max 3 Tries)",
         "name_ar": "القرش الأزرق — المُصلِح",
         "name_en": "Blue Shark — Fixer",
-        "simple_desc_ar": "يصلح الأخطاء التي اكتشفها قرش الحوت في جلسة نظيفة (بحد أقصى 3 محاولات)، وإذا فشل تتحول المهمة لحوت الأوركا.",
-        "simple_desc_en": "Fixes issues reported by Whale Shark in a fresh session (max 3 attempts), escalating to Orca if unresolved.",
-        "tech_desc_ar": "مُصلِح متخصص بمستوى القروش (تعديل ضمن النطاق + سياق نظيف إجباري): يعالج تقرير قرش الحوت ثم يعيده للمراجعة؛ عند الفشل 3 مرات يصعّد تلقائيًا لحوت الأوركا.",
-        "tech_desc_en": "Fresh-context surgical fixer at Sharks tier (scoped write): resolves Whale Shark findings for re-audit; max 3 attempts before escalating to Orca.",
+        "simple_desc_ar": "يصلح الأخطاء التي اكتشفها قرش الحوت أو المحكمة في جلسة نظيفة (بحد أقصى 3 محاولات)، وإذا فشل تتحول المهمة لحوت الأوركا.",
+        "simple_desc_en": "Fixes Court or Whale Shark findings in a fresh session (max 3 attempts), escalating to Orca if unresolved.",
+        "tech_desc_ar": "مُصلِح متخصص (تعديل ضمن النطاق + سياق نظيف إجباري + عدّاد fixer_attempts شامل لرفض المراجع والمحكمة <= 3 قبل التصعيد للأوركا).",
+        "tech_desc_en": "Fresh-context surgical fixer (scoped write + cumulative fixer_attempts <= 3 across Court & Reviewer rejections before escalating to Orca).",
         "tier": "core",
         "model_tier": "standard",
+        "enforcement_kind": "code_enforced",
+        "conditional": True,
         "read_only": False,
         "fresh_context_required": True,
         "required": False,
@@ -180,12 +193,14 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "title": "Dolphin (Research & Medium Tasks)",
         "name_ar": "الدلفين — البحث والمهام المتوسطة",
         "name_en": "Dolphin — Research & Medium Tasks",
-        "simple_desc_ar": "يجمع البيانات ويبحث ويتحقق من المعلومات وينجز المهام الصغيرة والمتوسطة والثانوية بسرعة وكفاءة.",
-        "simple_desc_en": "Gathers data, researches docs, verifies facts, and handles small-to-medium supporting tasks quickly.",
-        "tech_desc_ar": "وكيل البحث والمهام المساندة (نموذج سريع، تعديل ضمن النطاق): يجمع الوثائق ويتحقق من المعطيات وينفّذ التعديلات الثانوية والمتوسطة.",
-        "tech_desc_en": "Fast research, verification, and small/medium task worker (scoped write): gathers context, validates assumptions, and completes secondary tasks.",
+        "simple_desc_ar": "يجمع البيانات ويوثّق ملخص البحث، أو ينجز المهام المساندة الصغيرة والمتوسطة ضمن نطاق مستقل.",
+        "simple_desc_en": "Gathers verified research briefs with sources, or handles small-to-medium supporting tasks within disjoint allowed paths.",
+        "tech_desc_ar": "وكيل مزدوج الوضع مفروض بالكود: وضع بحثي قراءة فقط (submit_research_brief)، أو وضع تنفيذي مساند ضمن مسارات غير متداخلة.",
+        "tech_desc_en": "Dual-mode worker: read-only research brief producer (submit_research_brief) or disjoint-scope supporting task implementer.",
         "tier": "specialist",
         "model_tier": "fast",
+        "enforcement_kind": "code_enforced",
+        "conditional": False,
         "read_only": False,
         "fresh_context_required": False,
         "required": False,
@@ -197,38 +212,42 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "ocean_id": "white_dolphin",
         "icon": "🤍",
         "title": "White Dolphin (Lessons Broadcaster)",
-        "name_ar": "الدلفين الأبيض — ناقل الأخطاء والحلول",
-        "name_en": "White Dolphin — Error & Fix Broadcaster",
-        "simple_desc_ar": "ينبّه القروش المنفّذين بالأخطاء التي حدثت سابقًا وكيف تم حلها حتى لا يكرروا نفس الغلطة أبدًا.",
-        "simple_desc_en": "Briefs Sharks on previous errors and exactly how they were fixed so the crew never repeats the same mistake.",
-        "tech_desc_ar": "ناقل الدروس المستفادة (قراءة فقط): يلخّص سجل الأعطال والحلول المعتمدة ويزوّد به القروش قبل التنفيذ لمنع تكرار الأخطاء.",
-        "tech_desc_en": "Read-only postmortem & lesson broadcaster: distills prior failures and verified fixes into concise briefings for Sharks to prevent regressions.",
+        "name_ar": "الدلفين الأبيض — ذاكرة الأخطاء والحلول",
+        "name_en": "White Dolphin — Automatic Lessons Memory",
+        "simple_desc_ar": "ذاكرة تلقائية تسجّل كل خطأ سابق وكيف تم حله وتنبّه القروش قبل العمل حتى لا تتكرر نفس الغلطة.",
+        "simple_desc_en": "Automatic error-to-fix memory that records resolved failures and briefs Sharks at task start so mistakes never repeat.",
+        "tech_desc_ar": "ذاكرة دروس تلقائية مفروضة بالكود (lessons.json، قراءة فقط، صفر تكلفة جلسة): تلتقط الأعطال المحلولة وتحقنها في PASSPORT.md وstart_task.",
+        "tech_desc_en": "Zero-cost automatic postmortem memory (lessons.json, read-only): captures fail->pass transitions and injects lessons into PASSPORT.md & start_task.",
         "tier": "specialist",
         "model_tier": "fast",
+        "enforcement_kind": "code_enforced",
+        "conditional": False,
         "read_only": True,
         "fresh_context_required": False,
         "required": False,
         "default_count": 1,
-        "description": "Read-only lesson broadcaster informing Sharks of past failures and verified solutions.",
+        "description": "Automatic read-only lesson memory informing Sharks of past failures and verified solutions.",
     },
     "shrimp": {
         "order": 8,
         "ocean_id": "shrimp",
         "icon": "🦐",
         "title": "Shrimp (Director's Courier)",
-        "name_ar": "الروبيان — مراسل الشركة",
-        "name_en": "Shrimp — Director's Messenger",
-        "simple_desc_ar": "مراسل خفيف مهمته الوحيدة نقل المعلومات إلى المدير الحوت الأزرق وتوصيل توجيهات المدير للفريق حرفيًا فقط.",
-        "simple_desc_en": "Lightweight courier whose sole job is relaying information to Blue Whale and delivering Blue Whale's instructions verbatim.",
-        "tech_desc_ar": "ناقل رسائل خفيف جدًا (قراءة فقط بدون أي تعديل): يمرّر ملخصات التسليم وتوجيهات الحوت الأزرق حرفيًا دون تفسير أو تعديل.",
-        "tech_desc_en": "Ultra-lightweight read-only relay courier: delivers structured status payloads to Blue Whale and verbatim directives back—zero edits, zero improvisation.",
+        "name_ar": "الروبيان — ملخّص ومراسل خفيف",
+        "name_en": "Shrimp — Lightweight Context Courier",
+        "simple_desc_ar": "دور تلخيص ونقل خفيف بالبرومبت (قراءة فقط) ينقل خلاصة الحالة والتوجيهات باختصار لتوفير استهلاك السياق.",
+        "simple_desc_en": "Lightweight read-only prompt courier summarizing PASSPORT.md and status updates to save context tokens.",
+        "tech_desc_ar": "دور تلخيص ونقل خفيف بالبرومبت (قراءة فقط مفروضة بالخطاف): يختصر نقل الحالة بين الجلسات دون ادعاء فرض حرفي برمجي.",
+        "tech_desc_en": "Read-only prompt-level context summarizer & relay courier (write-blocked by Hook Guard; honest prompt coordination role).",
         "tier": "specialist",
         "model_tier": "light",
+        "enforcement_kind": "prompt_coordination",
+        "conditional": False,
         "read_only": True,
         "fresh_context_required": False,
         "required": False,
         "default_count": 1,
-        "description": "Read-only verbatim courier strictly relaying messages to and from the Blue Whale Director.",
+        "description": "Read-only lightweight prompt courier summarizing context between sessions.",
     },
     "ancient_whale": {
         "order": 9,
@@ -237,12 +256,14 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "title": "Ancient Whale (Contradiction Quorum 2/3)",
         "name_ar": "الحوت القديم — كاشف التناقضات (2 من 3)",
         "name_en": "Ancient Whale — Contradiction Quorum (2 of 3)",
-        "simple_desc_ar": "يدقّق في التناقضات وصحة الادعاءات بعقل المدير دون تعديل أو تواصل مباشر؛ وإذا وجد تناقضًا يُستدعى 3 حيتان قديمة ويجب اتفاق 2 من 3 لاعتماده.",
-        "simple_desc_en": "Frontier-grade isolated claim auditor; if a contradiction is found, 3 Ancient Whales vote independently and 2 of 3 must agree to ratify it.",
-        "tech_desc_ar": "مدقّق التناقضات والتحقق من الادعاءات (قراءة فقط + معزول بسياق نظيف + نصاب 2 من 3): لا يعدّل ولا يتواصل مباشرة؛ يرفع التناقض للمدير فقط بعد اتفاق 2 من أصل 3 حيتان قديمة.",
-        "tech_desc_en": "Isolated frontier claim & contradiction verifier (read-only, fresh context, 2-of-3 quorum): cannot modify code; escalates verified contradictions only when at least 2 of 3 independent Ancient Whales concur.",
+        "simple_desc_ar": "يُفعّل عند ظهور تناقض؛ يصوّت 3 حيتان قديمة من 3 جلسات مستقلة ويجب اتفاق 2 من 3 لحسم الادعاء.",
+        "simple_desc_en": "Conditional dispute & contradiction quorum: 3 independent sessions vote blind and 2 of 3 must concur to ratify.",
+        "tech_desc_ar": "محكّم تناقضات شرطي مفروض بالكود (قراءة فقط + 3 جلسات مستقلة عبر submit_quorum_vote + إخفاء أصوات الأقران + حسم 2/3 آلي).",
+        "tech_desc_en": "Code-enforced conditional 2-of-3 quorum verifier (read-only, 3 distinct Hook-verified sessions, blind peer voting).",
         "tier": "specialist",
         "model_tier": "frontier",
+        "enforcement_kind": "code_enforced",
+        "conditional": True,
         "read_only": True,
         "fresh_context_required": True,
         "required": False,
@@ -257,12 +278,14 @@ ROLES_REGISTRY: dict[str, dict[str, Any]] = {
         "title": "Consultants (3-Advisor Plan Board)",
         "name_ar": "الاستشاريون (مجلس الـ 3)",
         "name_en": "Consultants (3-Advisor Board)",
-        "simple_desc_ar": "3 مستشارين بعقل قوي يوازي المدير، يراجعون خطة المدير ويقيّمون دقتها ويكشفون ثغراتها قبل بدء العمل.",
-        "simple_desc_en": "3 frontier-grade advisors who stress-test, verify, and score the Director's plan before any work begins.",
-        "tech_desc_ar": "مجلس مراجعة الخطة من 3 مستشارين بأقوى نموذج (قراءة فقط + سياق نظيف): يفحصون دقة الخطة والمخاطر ونطاق الملفات قبل بدء التنفيذ.",
-        "tech_desc_en": "3-member frontier pre-execution advisory board (read-only, fresh context): stress-tests plan accuracy, risks, scope, and testability before implementation.",
+        "simple_desc_ar": "3 مستشارين في 3 جلسات مستقلة يفحصون الخطة ويقيّمون مخاطرها وثغراتها قبل أن تختم الموافقة.",
+        "simple_desc_en": "3 independent advisors who audit and score the proposed plan before Gate UI approval.",
+        "tech_desc_ar": "مجلس مراجعة خطة قبل الموافقة مفروض بالكود (طور awaiting_plan_audit + 3 جلسات مستقلة عبر submit_plan_audit + حساب متوسط آلي).",
+        "tech_desc_en": "Code-enforced 3-session pre-approval plan audit board (awaiting_plan_audit phase + blind independent submit_plan_audit scoring).",
         "tier": "specialist",
         "model_tier": "frontier",
+        "enforcement_kind": "code_enforced",
+        "conditional": True,
         "read_only": True,
         "fresh_context_required": True,
         "required": False,
@@ -323,9 +346,45 @@ def context_meter_path(project_root: Path) -> Path:
     return get_state_dir(project_root) / "context_meter.json"
 
 
+def lessons_file_path(project_root: Path) -> Path:
+    return get_state_dir(project_root) / "lessons.json"
+
+
+def load_lessons(project_root: Path) -> list[dict[str, Any]]:
+    data = read_json(lessons_file_path(project_root), default=[])
+    return data if isinstance(data, list) else []
+
+
+def record_auto_lesson(
+    project_root: Path,
+    *,
+    goal: str,
+    failure_codes: list[str],
+    failure_summary: str,
+    resolution_summary: str,
+    files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Persist an automatic White Dolphin postmortem lesson when a failure is resolved."""
+    lesson = {
+        "lesson_id": f"lsn-{sha256_json({'g': goal, 'f': failure_summary, 't': utc_now()})[:10]}",
+        "goal": (goal or "").strip()[:140],
+        "failure_codes": sorted(set(str(c) for c in failure_codes if c)),
+        "failure_summary": (failure_summary or "").strip()[:240],
+        "resolution_summary": (resolution_summary or "").strip()[:240],
+        "files": [str(f) for f in (files or [])][:12],
+        "recorded_at": utc_now(),
+    }
+    with file_lock(state_lock_path(project_root)):
+        existing = load_lessons(project_root)
+        existing.append(lesson)
+        existing = existing[-50:]
+        atomic_write_json(lessons_file_path(project_root), existing)
+    return lesson
+
+
 def default_state(project_root: Path) -> dict[str, Any]:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "app": brand.APP_NAME,
         "project_id": project_id_hash(project_root),
         "phase": "planning",
@@ -333,6 +392,12 @@ def default_state(project_root: Path) -> dict[str, Any]:
         "preset": "balanced",
         "roles": list(PRESETS["balanced"]),
         "agent_limit": 3,
+        "max_delegations_per_task": 12,
+        "delegations_count": 0,
+        "active_leases": {},
+        "strict_terminal_mode": False,
+        "enforcement_mode": "ASSISTED_ORCHESTRATION",
+        "hook_seen": False,
         "roles_registry_keys": list(ROLES_REGISTRY.keys()),
         "escalation_recommended": None,
         "goal": "",
@@ -340,20 +405,29 @@ def default_state(project_root: Path) -> dict[str, Any]:
         "shift_required": False,
         "shift_start_bytes": 0,
         "shift_start_chars": 0,
+        "shift_transcript_path": "",
         "consecutive_failures": 0,
         "max_consecutive_failures": MAX_CONSECUTIVE_FAILURES,
+        "fixer_attempts": 0,
         "active_plan": None,
         "active_approval_id": None,
         "delivery_approval_id": None,
+        "plan_baseline_snapshot_id": None,
         "task_snapshot_id": None,
         "latest_snapshot_id": None,
         "last_court": None,
         "review_completed_court_ts": None,
+        "pending_lesson_failure": None,
         "last_handoff": None,
         "handoff_history": [],
         "active_conversation_id": None,
         "implementer_conversation_id": None,
+        "implementer_conversation_ids": [],
+        "fixer_conversation_ids": [],
         "blocked_conversation_ids": [],
+        "assignments": {},
+        "role_outputs": {},
+        "contradiction_claims": {},
         "context_meter": {
             "usage_ratio": 0.0,
             "mode": "idle",
@@ -385,6 +459,12 @@ def init_project_state(project_root: Path) -> dict[str, Any]:
                 "created_at": utc_now(),
             },
         )
+    else:
+        meta_existing = read_json(meta_path, default={})
+        if isinstance(meta_existing, dict) and meta_existing.get("version") != brand.VERSION:
+            meta_existing["version"] = brand.VERSION
+            meta_existing["updated_at"] = utc_now()
+            atomic_write_json(meta_path, meta_existing)
 
     s_path = state_file_path(project_root)
     if s_path.exists():
@@ -396,20 +476,38 @@ def init_project_state(project_root: Path) -> dict[str, Any]:
 
 
 def load_state(project_root: Path) -> dict[str, Any]:
-    """Load persisted state, merging any missing default keys safely."""
+    """Load persisted state, merging any missing default keys safely and upgrading schema_version."""
     base = default_state(project_root)
     loaded = read_json(state_file_path(project_root))
     if isinstance(loaded, dict):
         base.update(loaded)
+        base["schema_version"] = 2
     return base
 
 
-def save_state(project_root: Path, state: dict[str, Any]) -> dict[str, Any]:
-    """Atomically save state.json and regenerate PASSPORT.md."""
+def _save_state_unlocked(project_root: Path, state: dict[str, Any]) -> dict[str, Any]:
+    """Persist state.json and PASSPORT.md assuming caller already holds state_lock_path."""
     state["updated_at"] = utc_now()
     atomic_write_json(state_file_path(project_root), state)
     write_passport(project_root, state)
     return state
+
+
+def save_state(project_root: Path, state: dict[str, Any]) -> dict[str, Any]:
+    """Atomically save state.json under state_lock_path and regenerate PASSPORT.md."""
+    with file_lock(state_lock_path(project_root)):
+        return _save_state_unlocked(project_root, state)
+
+
+def mutate_state(
+    project_root: Path,
+    mutator: Callable[[dict[str, Any]], Any],
+) -> dict[str, Any]:
+    """Serialize read -> mutate -> write of state.json under a single short-lived file lock."""
+    with file_lock(state_lock_path(project_root)):
+        state = load_state(project_root)
+        mutator(state)
+        return _save_state_unlocked(project_root, state)
 
 
 def build_plan_record(
@@ -421,6 +519,8 @@ def build_plan_record(
     preset: str = "balanced",
     custom_roles: list[str] | None = None,
     agent_limit: int = 3,
+    max_delegations_per_task: int | None = None,
+    strict_terminal_mode: bool = False,
     deliverables: list[str] | None = None,
     risks: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -441,6 +541,11 @@ def build_plan_record(
     clean_risks = [r.strip() for r in (risks or []) if r and r.strip()]
     resolved_preset, roles = resolve_preset_roles(preset, custom_roles)
     clamped_limit = max(1, min(20, int(agent_limit or 3)))
+    default_delegations = max(6, clamped_limit * 4)
+    clamped_delegations = max(
+        1,
+        min(60, int(max_delegations_per_task if max_delegations_per_task is not None else default_delegations)),
+    )
 
     canonical_body = {
         "goal": clean_goal,
@@ -450,6 +555,8 @@ def build_plan_record(
         "preset": resolved_preset,
         "roles": roles,
         "agent_limit": clamped_limit,
+        "max_delegations_per_task": clamped_delegations,
+        "strict_terminal_mode": bool(strict_terminal_mode),
         "deliverables": clean_deliverables,
         "risks": clean_risks,
     }
@@ -465,23 +572,77 @@ def record_court_outcome(
     project_root: Path,
     verdict: str,
     court_summary: dict[str, Any],
+    *,
+    findings: list[dict[str, Any]] | None = None,
+    changed_files: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Update state with court verdict and enforce the 3-strike circuit breaker (escalating to Orca)."""
+    """Update state with court verdict, auto-capture White Dolphin lessons, and enforce 3-strikes."""
+    captured_lesson: dict[str, Any] | None = None
     with file_lock(state_lock_path(project_root)):
         state = load_state(project_root)
+        prev_pending = state.get("pending_lesson_failure")
         state["last_court"] = court_summary
         state["review_completed_court_ts"] = None
+        # Close active writer assignments at Evidence Court boundary so sequential Fixer/Orca never hit false parallel conflicts
+        asgs = dict(state.get("assignments") or {})
+        for c_id, a_body in asgs.items():
+            if isinstance(a_body, dict) and not a_body.get("read_only") and a_body.get("status") == "active":
+                a_body["status"] = "court_evaluated"
+        state["assignments"] = asgs
         if verdict in ("PASS", "SYNTAX_ONLY"):
             state["consecutive_failures"] = 0
             state["escalation_recommended"] = None
+            has_verify_cmds = bool((state.get("active_plan") or {}).get("verify_commands"))
+            lesson_resolved = (verdict == "PASS") or (verdict == "SYNTAX_ONLY" and not has_verify_cmds)
+            if lesson_resolved and isinstance(prev_pending, dict) and prev_pending.get("summary"):
+                captured_lesson = {
+                    "goal": str((state.get("active_plan") or {}).get("goal") or state.get("goal") or ""),
+                    "failure_codes": list(prev_pending.get("codes") or []),
+                    "failure_summary": str(prev_pending.get("summary") or ""),
+                    "resolution_summary": (
+                        f"Resolved and passed Evidence Court ({verdict}) touching {len(changed_files or [])} file(s)."
+                    ),
+                    "files": list(changed_files or prev_pending.get("files") or []),
+                }
+                state["pending_lesson_failure"] = None
         else:
+            codes = [str(f.get("code") or "CMD_FAILED") for f in (findings or [])]
+            if not codes:
+                codes = ["VERIFY_COMMAND_FAILED"]
+            first_msg = (
+                str((findings or [{}])[0].get("message") or "Verification command failed")
+                if findings
+                else "Verification command failed"
+            )
+            state["pending_lesson_failure"] = {
+                "codes": codes[:8],
+                "summary": first_msg[:220],
+                "files": list(changed_files or [])[:10],
+                "timestamp": utc_now(),
+            }
             failures = int(state.get("consecutive_failures") or 0) + 1
             state["consecutive_failures"] = failures
+            if state.get("phase") == "fixing" and state.get("active_role") == "fixer":
+                fixer_tries = int(state.get("fixer_attempts") or 0) + 1
+                state["fixer_attempts"] = fixer_tries
+                active_conv = state.get("active_conversation_id")
+                if active_conv:
+                    fconvs = list(state.get("fixer_conversation_ids") or [])
+                    if active_conv not in fconvs:
+                        fconvs.append(str(active_conv))
+                        state["fixer_conversation_ids"] = fconvs[-20:]
+                if fixer_tries >= int(ROLES_REGISTRY["fixer"]["max_attempts"]):
+                    failures = max(failures, MAX_CONSECUTIVE_FAILURES)
+                    state["consecutive_failures"] = failures
             if failures >= int(state.get("max_consecutive_failures") or MAX_CONSECUTIVE_FAILURES):
                 state["phase"] = "halted_3_strikes"
                 state["active_role"] = "manager"
                 state["escalation_recommended"] = "orca"
-        return save_state(project_root, state)
+        saved = _save_state_unlocked(project_root, state)
+
+    if captured_lesson is not None:
+        record_auto_lesson(project_root, **captured_lesson)
+    return saved
 
 
 def record_handoff(
@@ -521,12 +682,14 @@ def record_handoff(
 
         ctx_details = (state.get("context_meter") or {}).get("details") or {}
         effective_chars = int(transcript_chars or ctx_details.get("total_chars") or 0)
+        recorded_tpath = str(ctx_details.get("transcript_path") or state.get("shift_transcript_path") or "")
 
         state["blocked_conversation_ids"] = blocked[-50:]
         state["shift"] = int(state.get("shift") or 1) + 1
         state["shift_required"] = False
         state["shift_start_bytes"] = int(transcript_bytes)
         state["shift_start_chars"] = effective_chars
+        state["shift_transcript_path"] = recorded_tpath
         state["last_handoff"] = normalized
         history = list(state.get("handoff_history") or [])
         history.append(normalized)
@@ -534,13 +697,22 @@ def record_handoff(
         state["active_role"] = next_role
         state["active_conversation_id"] = None
 
+        # Release one active delegation lease on clean handoff if present
+        leases = dict(state.get("active_leases") or {})
+        if old_conv and old_conv in leases:
+            leases.pop(old_conv, None)
+        elif leases:
+            oldest_key = next(iter(leases))
+            leases.pop(oldest_key, None)
+        state["active_leases"] = leases
+
         ctx = dict(state.get("context_meter") or {})
         ctx["warning"] = False
         ctx["hard_blocked"] = False
         ctx["updated_at"] = utc_now()
         state["context_meter"] = ctx
 
-        return save_state(project_root, state)
+        return _save_state_unlocked(project_root, state)
 
 
 def update_context_meter(
@@ -596,5 +768,5 @@ def update_context_meter(
                     state["blocked_conversation_ids"] = blocked[-50:]
             needs_state_write = True
         if needs_state_write:
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
     return meter

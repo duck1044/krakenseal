@@ -75,6 +75,125 @@ def _secrets_lock_file(project_root: Path) -> Path:
     return _secrets_dir() / f"{project_id_hash(project_root)}.lock"
 
 
+def _tickets_file(project_root: Path) -> Path:
+    return _secrets_dir() / f"{project_id_hash(project_root)}_tickets.json"
+
+
+def canonical_tool_args_hash(tool_args: dict[str, Any] | None) -> str:
+    """Compute a deterministic SHA-256 hash of non-null MCP tool arguments."""
+    cleaned = {
+        str(k): v
+        for k, v in (tool_args or {}).items()
+        if v is not None and str(k) != "project_root"
+    }
+    return sha256_json(cleaned)
+
+
+def issue_hook_ticket(
+    project_root: Path,
+    *,
+    tool_suffix: str,
+    tool_args: dict[str, Any] | None = None,
+    conversation_id: str = "",
+    protocol: str = "",
+    model_name: str = "",
+    transcript_path: str = "",
+    ttl_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Issue a short-lived HMAC-signed Hook->MCP call ticket stored outside the workspace."""
+    ensure_project_secret(project_root)
+    with file_lock(_secrets_lock_file(project_root)):
+        tpath = _tickets_file(project_root)
+        raw_list = read_json(tpath, default=[])
+        tickets: list[dict[str, Any]] = raw_list if isinstance(raw_list, list) else []
+        now_ts = time.time()
+        tickets = [
+            t
+            for t in tickets
+            if isinstance(t, dict)
+            and not t.get("used")
+            and float(t.get("expires_at") or 0.0) >= now_ts
+        ]
+
+        body = {
+            "ticket_id": f"hkt-{secrets.token_hex(8)}",
+            "project_id": project_id_hash(project_root),
+            "tool_suffix": tool_suffix.strip().lower(),
+            "args_sha256": canonical_tool_args_hash(tool_args),
+            "conversation_id": str(conversation_id or ""),
+            "protocol": str(protocol or ""),
+            "model_name": str(model_name or ""),
+            "transcript_path": str(transcript_path or ""),
+            "issued_at": now_ts,
+            "expires_at": now_ts + max(2.0, float(ttl_seconds)),
+        }
+        sig = sign_payload(project_root, body)
+        entry = {"payload": body, "hmac_sha256": sig, "used": False}
+        tickets.append(entry)
+        tickets = tickets[-64:]
+        atomic_write_json(tpath, tickets, owner_only=True)
+        return body
+
+
+def consume_hook_ticket(
+    project_root: Path,
+    *,
+    tool_suffix: str,
+    tool_args: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Consume a single-use HMAC-signed Hook Call Ticket matching tool_suffix and args."""
+    tpath = _tickets_file(project_root)
+    if not tpath.exists():
+        return None
+    target_suffix = tool_suffix.strip().lower()
+    expected_args_hash = canonical_tool_args_hash(tool_args)
+
+    with file_lock(_secrets_lock_file(project_root)):
+        raw_list = read_json(tpath, default=[])
+        if not isinstance(raw_list, list):
+            return None
+        now_ts = time.time()
+        alive: list[dict[str, Any]] = []
+        exact_idx: int | None = None
+        fallback_indices: list[int] = []
+
+        for item in raw_list:
+            if not isinstance(item, dict) or item.get("used"):
+                continue
+            payload = item.get("payload")
+            sig = item.get("hmac_sha256")
+            if not isinstance(payload, dict) or not isinstance(sig, str):
+                continue
+            if float(payload.get("expires_at") or 0.0) < now_ts:
+                continue
+            if payload.get("project_id") != project_id_hash(project_root):
+                continue
+            if not verify_payload(project_root, payload, sig):
+                continue
+
+            cur_idx = len(alive)
+            alive.append(item)
+            if payload.get("tool_suffix") == target_suffix:
+                if exact_idx is None and payload.get("args_sha256") == expected_args_hash:
+                    exact_idx = cur_idx
+                elif now_ts - float(payload.get("issued_at") or 0.0) <= 5.0:
+                    fallback_indices.append(cur_idx)
+
+        chosen_idx = exact_idx
+        if chosen_idx is None and len(fallback_indices) == 1:
+            chosen_idx = fallback_indices[0]
+
+        if chosen_idx is None:
+            atomic_write_json(tpath, alive, owner_only=True)
+            return None
+
+        chosen = alive.pop(chosen_idx)
+        atomic_write_json(tpath, alive, owner_only=True)
+        result = dict(chosen["payload"])
+        result["verified_by_hook"] = True
+        return result
+
+
 def _load_secret_record(project_root: Path) -> dict[str, Any]:
     path = _secrets_file(project_root)
     with file_lock(_secrets_lock_file(project_root)):
@@ -118,6 +237,8 @@ def list_known_workspaces() -> list[Path]:
     workspaces: list[Path] = []
     seen: set[str] = set()
     for path in sdir.glob("*.json"):
+        if path.name.endswith("_tickets.json"):
+            continue
         data = read_json(path)
         if not isinstance(data, dict):
             continue

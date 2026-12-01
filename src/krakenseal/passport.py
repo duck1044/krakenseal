@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import brand
-from .paths import atomic_write_text, get_state_dir
+from .paths import atomic_write_text, get_state_dir, read_json
 
 
 def render_passport(project_root: Path, state: dict[str, Any]) -> str:
@@ -28,34 +28,49 @@ def render_passport(project_root: Path, state: dict[str, Any]) -> str:
     preset = str(state.get("preset") or "balanced")
     roles = ", ".join(state.get("roles") or [])
     agent_limit = int(state.get("agent_limit") or 3)
+    enf_mode = str(state.get("enforcement_mode") or "ASSISTED_ORCHESTRATION")
     shift = int(state.get("shift") or 1)
     failures = int(state.get("consecutive_failures") or 0)
     max_failures = int(state.get("max_consecutive_failures") or 3)
+    fixer_tries = int(state.get("fixer_attempts") or 0)
     pct = round(float(ctx.get("usage_ratio") or 0.0) * 100.0, 1)
     meter_mode = str(ctx.get("mode") or "idle")
     shift_req = "YES (open fresh context)" if state.get("shift_required") else "no"
     allowed = ", ".join(plan.get("allowed_paths") or []) or "(not locked yet)"
     verify = "; ".join(plan.get("verify_commands") or []) or "(none)"
     verdict = str(court.get("verdict") or "none")
-    latest_snap = str(state.get("latest_snapshot_id") or "none")
+    base_snap = str(state.get("plan_baseline_snapshot_id") or state.get("task_snapshot_id") or state.get("latest_snapshot_id") or "none")
     completed = ", ".join(handoff.get("files_touched") or []) or "none"
     remaining = "; ".join(handoff.get("remaining_steps") or []) or "none"
     issues = "; ".join(handoff.get("known_issues") or []) or "none"
+
+    lessons_raw = read_json(get_state_dir(project_root) / "lessons.json", default=[])
+    lessons_list = lessons_raw if isinstance(lessons_raw, list) else []
+    if lessons_list:
+        recent_lsn = [
+            f"[{','.join(item.get('failure_codes') or ['ERR'])}] {item.get('failure_summary', '')[:60]}"
+            for item in lessons_list[-2:]
+            if isinstance(item, dict)
+        ]
+        lessons_line = " | ".join(recent_lsn) or "none"
+    else:
+        lessons_line = "none"
 
     next_hint = _next_action_hint(phase, bool(state.get("shift_required")))
 
     lines = [
         f"# {brand.DISPLAY_NAME} Project Passport",
         "",
-        f"- **Workspace:** `{project_root.resolve().name}`",
+        f"- **Workspace:** `{project_root.resolve().name}` | **Mode:** `{enf_mode}`",
         f"- **Goal:** {goal}",
         f"- **Phase:** `{phase}` | **Active Role:** `{active_role}` | **Shift:** #{shift}",
-        f"- **Preset:** `{preset}` ({roles}) | **Agent Limit:** `{agent_limit}`",
-        f"- **Plan Hash:** `{plan_hash}` | **Latest Snapshot:** `{latest_snap}`",
-        f"- **Failure Streak:** `{failures}/{max_failures}` | **Last Court Verdict:** `{verdict}`",
+        f"- **Preset:** `{preset}` ({roles}) | **Max Delegations/Seats:** `{agent_limit}`",
+        f"- **Plan Hash:** `{plan_hash}` | **Baseline Snapshot:** `{base_snap}`",
+        f"- **Failure Streak:** `{failures}/{max_failures}` (Fixer: `{fixer_tries}/3`) | **Last Court Verdict:** `{verdict}`",
         f"- **Context Meter:** `{pct}%` ({meter_mode}) | **Handoff Required:** `{shift_req}`",
         f"- **Allowed Paths:** `{allowed}`",
         f"- **Verify Commands:** `{verify}`",
+        f"- **White Dolphin Lessons:** {lessons_line}",
         f"- **Recent Files Touched:** {completed}",
         f"- **Remaining Steps:** {remaining}",
         f"- **Known Issues:** {issues}",
@@ -72,6 +87,9 @@ def _next_action_hint(phase: str, shift_required: bool) -> str:
         )
     mapping = {
         "planning": "Ask clarifying questions (or quick_fix), then call `propose_plan`.",
+        "awaiting_plan_audit": (
+            "3 independent Consultants must call `submit_plan_audit` before human Gate UI opens."
+        ),
         "awaiting_approval": (
             f"Wait for human approval in browser Gate UI (or `{brand.CLI_COMMAND} ui`)."
         ),

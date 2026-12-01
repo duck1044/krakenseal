@@ -86,7 +86,7 @@ class TestMCPAndGateE2E(unittest.TestCase):
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual(len(responses), 4)  # notification returns no response
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], brand.MCP_SERVER_NAME)
-        self.assertEqual(len(responses[2]["result"]["tools"]), 7)
+        self.assertEqual(len(responses[2]["result"]["tools"]), len(mcp_server.TOOLS_SPEC))
 
         plan_payload = json.loads(responses[3]["result"]["content"][0]["text"])
         self.assertTrue(plan_payload["ok"])
@@ -204,14 +204,24 @@ class TestMCPAndGateE2E(unittest.TestCase):
             court_res = dispatcher.call_tool("run_court")
             self.assertEqual(court_res["verdict"], "PASS", court_res)
 
-            # Balanced preset enforces read-only Reviewer pass before finalize_delivery!
+            # Balanced preset enforces signed Whale Shark submit_review before finalize_delivery!
             fin_early = dispatcher.call_tool("finalize_delivery")
             self.assertFalse(fin_early["ok"])
-            self.assertIn("reviewer", fin_early["error"].lower())
+            self.assertIn("review", fin_early["error"].lower())
 
             rev_res = dispatcher.call_tool("start_task", {"role": "reviewer"})
             self.assertTrue(rev_res["ok"], rev_res)
             self.assertEqual(rev_res["phase"], "reviewing")
+
+            # Bare start_task(role="reviewer") MUST NOT unlock delivery without submit_review!
+            fin_still_blocked = dispatcher.call_tool("finalize_delivery")
+            self.assertFalse(fin_still_blocked["ok"])
+
+            sub_rev = dispatcher.call_tool(
+                "submit_review",
+                {"verdict": "APPROVE", "summary": "Verified mul() and unit test."},
+            )
+            self.assertTrue(sub_rev["ok"], sub_rev)
 
             fin_res = dispatcher.call_tool("finalize_delivery")
             self.assertTrue(fin_res["ok"], fin_res)

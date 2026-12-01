@@ -24,13 +24,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up Node.js (for honest JS syntax adapter verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Byte-compile check
         run: python -X utf8 -m compileall -q src tests
 
-      - name: Install package wheel (verifies templates & UI assets bundling)
-        run: python -X utf8 -m pip install --no-cache-dir .
+      - name: Build and install isolated wheel (verifies templates, unittest_runner & UI bundling)
+        run: |
+          python -X utf8 -m pip install --upgrade pip build
+          python -X utf8 -m build --wheel --outdir dist_ci
+          python -X utf8 -m pip install --no-cache-dir --find-links=dist_ci krakenseal
 
-      - name: Run full unittest suite against installed package
+      - name: Run full adversarial & lifecycle unittest suite against installed wheel
         env:
           PYTHONUTF8: "1"
           KRAKENSEAL_NO_BROWSER: "1"

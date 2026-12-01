@@ -16,6 +16,7 @@ from typing import Any
 
 from . import brand
 from .gate_ui import _apply_human_action, ensure_ui_server_running, open_gate_for_human
+from .mcp_server import TOOLS_SPEC
 from .passport import render_passport
 from .paths import (
     atomic_write_json,
@@ -29,7 +30,7 @@ from .paths import (
     resolve_real_python,
 )
 from .security import ensure_project_secret
-from .state import build_plan_record, init_project_state, load_state, save_state
+from .state import build_plan_record, init_project_state, load_state, mutate_state
 from .timemachine import TimeMachine
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -140,7 +141,10 @@ def _setup_claude_code(project_root: Path, python_exe: str) -> list[str]:
     pre_list = list(hooks_cfg.get("PreToolUse") or [])
     hook_cmd = _hook_command_string(python_exe)
     marker_entry = {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob|LS|WebFetch|Task|Agent",
+        "matcher": (
+            "Write|Edit|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob|LS|WebFetch|"
+            "Task|Agent|NotebookRead|TodoWrite|mcp__.*"
+        ),
         "hooks": [{"type": "command", "command": hook_cmd, "timeout": 30}],
     }
     # Replace any previous entry from this package to keep init idempotent
@@ -306,7 +310,7 @@ def _setup_hermes(project_root: Path, python_exe: str) -> list[str]:
         f"    - matcher: \".*\"\n"
         f"      command: {json.dumps(hook_cmd, ensure_ascii=False)}\n"
         f"      timeout: 30\n"
-        f"      fail_closed: false\n"
+        f"      fail_closed: true\n"
     )
     atomic_write_text(snippet_path, yaml_text)
     written.append(f"{brand.STATE_DIR}/hermes_config_snippet.yaml")
@@ -326,11 +330,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     tm.ensure_initialized()
     if not tm.list_snapshots():
         snap = tm.create_snapshot(label="init-baseline")
-        st = load_state(project_root)
-        st["latest_snapshot_id"] = snap["id"]
-        from .state import save_state
-
-        save_state(project_root, st)
+        mutate_state(project_root, lambda st: st.__setitem__("latest_snapshot_id", snap["id"]))
 
     _append_unique_lines(project_root / ".gitignore", [f"{brand.STATE_DIR}/"])
 
@@ -349,7 +349,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"     Files ready: {', '.join(written)}")
     print(
         f"     NEXT STEP:   Open a NEW chat (or reload MCP servers) in this workspace "
-        f"so the 7 {brand.DISPLAY_NAME} MCP tools connect."
+        f"so the {len(TOOLS_SPEC)} {brand.DISPLAY_NAME} MCP tools connect."
     )
     return 0
 
@@ -403,7 +403,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
         tools = lines[1]["result"]["tools"] if len(lines) >= 2 else []
-        mcp_ok = proc.returncode == 0 and len(tools) == 7
+        mcp_ok = proc.returncode == 0 and len(tools) == len(TOOLS_SPEC)
         mcp_detail = f"{len(tools)} MCP tools responded over UTF-8 stdio"
     except Exception as exc:
         mcp_detail = str(exc)
@@ -576,18 +576,19 @@ def _prepare_demo_workspace() -> Path:
             "آلة الزمن تحفظ نسخة احتياطية قبل أي خطوة للتراجع بضغطة زر.",
         ],
     )
-    st = load_state(demo_root)
-    st["goal"] = plan["goal"]
-    st["preset"] = plan["preset"]
-    st["roles"] = plan["roles"]
-    st["agent_limit"] = plan["agent_limit"]
-    st["active_plan"] = plan
-    st["active_approval_id"] = None
-    st["plan_decision"] = "pending"
-    st["phase"] = "awaiting_approval"
-    st["active_role"] = "manager"
-    st["latest_snapshot_id"] = snap_id
-    save_state(demo_root, st)
+    def _populate_demo(st: dict[str, Any]) -> None:
+        st["goal"] = plan["goal"]
+        st["preset"] = plan["preset"]
+        st["roles"] = plan["roles"]
+        st["agent_limit"] = plan["agent_limit"]
+        st["active_plan"] = plan
+        st["active_approval_id"] = None
+        st["plan_decision"] = "pending"
+        st["phase"] = "awaiting_approval"
+        st["active_role"] = "manager"
+        st["latest_snapshot_id"] = snap_id
+
+    mutate_state(demo_root, _populate_demo)
     return demo_root
 
 
@@ -641,7 +642,11 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     if not snaps:
         print("No Time Machine snapshots found.", file=sys.stderr)
         return 1
-    target_id = args.snapshot_id or str(load_state(root).get("task_snapshot_id") or snaps[-1]["id"])
+    target_id = args.snapshot_id or str(
+        load_state(root).get("plan_baseline_snapshot_id")
+        or load_state(root).get("task_snapshot_id")
+        or snaps[-1]["id"]
+    )
     res = _apply_human_action(root, action="rollback", snapshot_id=target_id, note=args.note or "")
     if not res.get("ok"):
         print(f"[ERROR] {res.get('error')}", file=sys.stderr)

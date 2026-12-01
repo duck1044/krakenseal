@@ -21,33 +21,41 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from . import brand
 from .gate_ui import read_ui_lock
 from .paths import (
-    file_lock,
     find_project_root,
     get_shadow_base_dir,
     get_state_dir,
     get_user_config_dir,
     matches_allowed_path,
     normalize_rel_path,
+    read_json,
 )
-from .security import list_known_workspaces, load_approval, verify_signed_approval
+from .security import (
+    issue_hook_ticket,
+    list_known_workspaces,
+    load_approval,
+    verify_signed_approval,
+)
 from .state import (
     CONTEXT_HARD_CAP_RATIO,
     MUTATING_PHASES,
     READONLY_PHASES,
     load_state,
-    save_state,
-    state_lock_path,
+    mutate_state,
+    state_file_path,
     update_context_meter,
 )
 
 DEFAULT_MODEL_WINDOW = 200_000
+DEFAULT_LEASE_TTL_SECONDS = 1800.0
 
 FILE_WRITE_TOOLS = frozenset(
     {
@@ -83,7 +91,7 @@ FILE_READ_TOOLS = frozenset(
 
 SHELL_TOOLS = frozenset({"run_command", "Bash", "terminal"})
 CODE_EXEC_TOOLS = frozenset({"execute_code", "browser_exec", "run_workflow"})
-DELEGATE_TOOLS = frozenset({"invoke_subagent", "delegate_task"})
+DELEGATE_TOOLS = frozenset({"invoke_subagent", "delegate_task", "Task", "Agent"})
 
 EXEMPT_AT_40_SUFFIXES = (
     "request_handoff",
@@ -99,6 +107,13 @@ MCP_OWN_TOOL_SUFFIXES = (
     "request_handoff",
     "finalize_delivery",
     "list_snapshots",
+    "submit_review",
+    "submit_plan_audit",
+    "submit_research_brief",
+    "submit_quorum_vote",
+    "open_contradiction_claim",
+    "submit_orca_resolution",
+    "submit_execution_map",
 )
 
 READONLY_SHELL_PREFIXES = (
@@ -256,12 +271,21 @@ def _extract_command_text(tool_args: dict[str, Any]) -> str:
     return "\n".join(_collect_arg_strings(tool_args))
 
 
-def _tool_matches_suffix(tool_name: str, suffixes: tuple[str, ...]) -> bool:
+def _match_mcp_suffix(tool_name: str, suffixes: tuple[str, ...]) -> str | None:
     low = tool_name.strip().lower()
+    server_tok = brand.MCP_SERVER_NAME.lower()
     for sfx in suffixes:
-        if low == sfx or low.endswith(f"_{sfx}") or low.endswith(f":{sfx}") or low.endswith(f".{sfx}"):
-            return True
-    return False
+        if low == sfx:
+            return sfx
+        if server_tok in low and (
+            low.endswith(f"_{sfx}") or low.endswith(f":{sfx}") or low.endswith(f".{sfx}")
+        ):
+            return sfx
+    return None
+
+
+def _tool_matches_suffix(tool_name: str, suffixes: tuple[str, ...]) -> bool:
+    return _match_mcp_suffix(tool_name, suffixes) is not None
 
 
 def _resolve_model_window(model_name: str) -> int:
@@ -383,6 +407,21 @@ def measure_context_usage(
     except OSError:
         return None
 
+    prev_tpath = str(state.get("shift_transcript_path") or "")
+    cur_tpath = str(tpath)
+    if cur_tpath and cur_tpath != prev_tpath:
+        def _sync_shift_tpath(st: dict[str, Any]) -> None:
+            old_tp = str(st.get("shift_transcript_path") or "")
+            if old_tp and old_tp != cur_tpath:
+                st["shift_start_chars"] = 0
+                st["shift_start_bytes"] = 0
+            elif int(st.get("shift") or 1) > 1 and not old_tp:
+                st["shift_start_chars"] = 0
+                st["shift_start_bytes"] = 0
+            st["shift_transcript_path"] = cur_tpath
+
+        state = mutate_state(project_root, _sync_shift_tpath)
+
     shift_start_chars = int(state.get("shift_start_chars") or 0)
     delta_chars = max(0, total_chars - shift_start_chars)
     baseline_tokens = 12_000
@@ -451,8 +490,10 @@ def _global_unconditional_guard(
     """
     user_cfg = get_user_config_dir().resolve()
     shadow_base = get_shadow_base_dir().resolve()
+    self_guard_file = Path(__file__).resolve()
     user_cfg_low = _norm_slash(str(user_cfg)).lower()
     shadow_low = _norm_slash(str(shadow_base)).lower()
+    self_guard_low = _norm_slash(str(self_guard_file)).lower()
 
     # 1. Direct path check on ALL tools (read, write, patch, grep, etc.)
     path_probes = [target_path] if target_path else []
@@ -480,8 +521,8 @@ def _global_unconditional_guard(
                 f"Accessing {brand.DISPLAY_NAME} user-private secrets directory "
                 "is strictly forbidden."
             )
-        if tool_name in FILE_WRITE_TOOLS and "hook_guard.py" in low_p:
-            return f"Modifying {brand.DISPLAY_NAME} hook_guard.py is forbidden."
+        if tool_name in FILE_WRITE_TOOLS and _path_is_under(probe, self_guard_file, base_cwd=cwd):
+            return f"Modifying active {brand.DISPLAY_NAME} hook_guard module is forbidden."
 
     # 2. Command / code / browser / subagent check against secrets, shadows, and Gate UI ports
     is_exec_or_browser = (
@@ -504,11 +545,13 @@ def _global_unconditional_guard(
         secret_markers = (
             user_cfg_low,
             shadow_low,
+            self_guard_low,
             f"{brand.USER_CONFIG_DIR.lower()}/secrets",
-            "hook_guard.py",
             "_apply_human_action",
             "save_signed_approval",
             "issue_nonce",
+            "issue_hook_ticket",
+            "consume_hook_ticket",
             "get_or_refresh_active_nonce",
             "open_gate_for_human",
             "ensure_project_secret",
@@ -578,8 +621,9 @@ def _resolve_project_root_with_cross_cwd(
     workspace_paths: list[str],
     extra: dict[str, Any],
     known_workspaces: list[Path],
+    conversation_id: str = "",
 ) -> Path | None:
-    """Locate initialized workspace from path, cwd, env/extra, OR shell/code text."""
+    """Locate initialized workspace from path, cwd, env/extra, shell/code text, or bound session."""
     # Direct path probes first
     direct_probes: list[str] = []
     if target_path:
@@ -624,6 +668,43 @@ def _resolve_project_root_with_cross_cwd(
                     if found is not None:
                         return found
 
+    # 3. Session-bound & own-MCP fallback when agent changes cwd outside workspace (e.g. `~` in Hermes)
+    valid_ws = [ws for ws in known_workspaces if (get_state_dir(ws) / "project.json").is_file()]
+    if valid_ws:
+        ws_states: list[tuple[Path, dict[str, Any]]] = []
+        for ws in valid_ws:
+            st = read_json(state_file_path(ws), default={})
+            ws_states.append((ws, st if isinstance(st, dict) else {}))
+        ws_states.sort(key=lambda item: str(item[1].get("updated_at") or ""), reverse=True)
+
+        conv_clean = conversation_id.strip()
+        if conv_clean:
+            for ws, st in ws_states:
+                blocked = st.get("blocked_conversation_ids") or []
+                asgs = st.get("assignments") if isinstance(st.get("assignments"), dict) else {}
+                conv_asg = asgs.get(conv_clean)
+                is_readonly_asg = isinstance(conv_asg, dict) and bool(conv_asg.get("read_only"))
+                phase_val = str(st.get("phase") or "planning")
+                active_workflow = phase_val not in {"planning", "delivered"} and (
+                    conv_clean == st.get("active_conversation_id")
+                    or conv_clean == st.get("implementer_conversation_id")
+                    or conv_clean in asgs
+                    or conv_clean in (st.get("implementer_conversation_ids") or [])
+                    or conv_clean in (st.get("fixer_conversation_ids") or [])
+                    or any(
+                        isinstance(v, dict) and v.get("parent_conversation_id") == conv_clean
+                        for v in (st.get("active_leases") or {}).values()
+                    )
+                )
+                if conv_clean in blocked or is_readonly_asg or active_workflow:
+                    return ws
+
+        if _match_mcp_suffix(tool_name, MCP_OWN_TOOL_SUFFIXES + EXEMPT_AT_40_SUFFIXES) is not None:
+            for ws, st in ws_states:
+                if st.get("active_plan") and str(st.get("phase") or "planning") not in {"planning", "delivered"}:
+                    return ws
+            return ws_states[0][0]
+
     return None
 
 
@@ -666,12 +747,13 @@ def _is_path_protected(project_root: Path, target_str: str) -> str | None:
         ".mcp.json",
         ".agents/hooks.json",
         f".agents/plugins/{brand.APP_NAME.lower()}",
-        "hook_guard.py",
     )
     padded = f"/{lower_raw.lstrip('/')}/"
     for marker in protected_markers:
         if marker in lower_raw or marker in padded:
             return f"Modification of protected guard/config path ('{marker}') is forbidden."
+    if cand is not None and cand == Path(__file__).resolve():
+        return "Modification of active hook_guard module is forbidden."
     return None
 
 
@@ -701,11 +783,11 @@ def _is_command_tampering(project_root: Path, command_text: str) -> str | None:
         brand.USER_CONFIG_DIR.lower(),
         user_cfg_str,
         shadow_str,
+        _norm_slash(str(Path(__file__).resolve())).lower(),
         ".claude/settings.json",
         ".mcp.json",
         ".agents/hooks.json",
         f".agents/plugins/{brand.APP_NAME.lower()}",
-        "hook_guard.py",
     )
     for token in forbidden_substrings:
         if token and token in lower:
@@ -794,11 +876,18 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, bool, str]:
         workspace_paths=info["workspace_paths"],
         extra=info["extra"],
         known_workspaces=known_workspaces,
+        conversation_id=info["conversation_id"],
     )
     if project_root is None:
         return protocol, True, ""
 
     state = load_state(project_root)
+    if not state.get("hook_seen") or state.get("enforcement_mode") != "FULL_ENFORCEMENT":
+        def _mark_hook_seen(st: dict[str, Any]) -> None:
+            st["hook_seen"] = True
+            st["enforcement_mode"] = "FULL_ENFORCEMENT"
+
+        state = mutate_state(project_root, _mark_hook_seen)
 
     # 2. Workspace-scoped Tamper Protection (EVEN during implementing/fixing)
     if tool_name in FILE_WRITE_TOOLS:
@@ -823,17 +912,105 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, bool, str]:
     if meter is not None:
         state = load_state(project_root)
 
-    is_exempt_40 = _tool_matches_suffix(tool_name, EXEMPT_AT_40_SUFFIXES)
-    is_own_mcp = _tool_matches_suffix(tool_name, MCP_OWN_TOOL_SUFFIXES)
+    conv_id = info["conversation_id"]
+    blocked_convs = set(state.get("blocked_conversation_ids") or [])
+    phase = str(state.get("phase") or "planning")
+
+    exempt_suffix = _match_mcp_suffix(tool_name, EXEMPT_AT_40_SUFFIXES)
+    own_mcp_suffix = _match_mcp_suffix(tool_name, MCP_OWN_TOOL_SUFFIXES)
+
+    if exempt_suffix is not None:
+        issue_hook_ticket(
+            project_root,
+            tool_suffix=exempt_suffix,
+            tool_args=tool_args,
+            conversation_id=conv_id,
+            protocol=protocol,
+            model_name=info["model_name"],
+            transcript_path=info["transcript_path"],
+        )
+        return protocol, True, ""
+
+    if own_mcp_suffix is not None:
+        if conv_id and conv_id in blocked_convs:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} session isolation lock: this conversation already handed off "
+                "or hit the 40% context cap. Open a NEW fresh chat or subagent and resume from "
+                f"`{brand.STATE_DIR}/PASSPORT.md`."
+            )
+        if phase == "halted_3_strikes":
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} 3-Strike Circuit Breaker tripped (`halted_3_strikes`). "
+                f"MCP workflow mutations are locked until the human owner acts in Gate UI (`{brand.CLI_COMMAND} ui`)."
+            )
+        issue_hook_ticket(
+            project_root,
+            tool_suffix=own_mcp_suffix,
+            tool_args=tool_args,
+            conversation_id=conv_id,
+            protocol=protocol,
+            model_name=info["model_name"],
+            transcript_path=info["transcript_path"],
+        )
+        return protocol, True, ""
+
+    # 3b. Enforce Delegation Leases (agent_limit with auto-TTL + max_delegations_per_task)
+    if tool_name in DELEGATE_TOOLS and phase in {
+        "awaiting_plan_audit",
+        "plan_approved",
+        "implementing",
+        "reviewing",
+        "fixing",
+    }:
+        if conv_id and conv_id in blocked_convs:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} session isolation lock: blocked conversation cannot spawn subagents."
+            )
+        now_ts = time.time()
+        leases = {
+            k: v
+            for k, v in (state.get("active_leases") or {}).items()
+            if isinstance(v, dict) and float(v.get("expires_at_ts") or 0.0) > now_ts
+        }
+        max_seats = max(1, int(state.get("agent_limit") or 3))
+        max_del = max(1, int(state.get("max_delegations_per_task") or max(6, max_seats * 4)))
+        cur_del = int(state.get("delegations_count") or 0)
+        if cur_del >= max_del:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} delegation cap reached ({cur_del}/{max_del} delegations for this plan). "
+                "Complete pending work or propose a revised plan if higher delegation budget is needed."
+            )
+        if len(leases) >= max_seats:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} concurrent agent_limit reached ({len(leases)}/{max_seats} active seats). "
+                "Wait for active subagents to submit their output before delegating another."
+            )
+
+        lease_id = f"lse-{secrets.token_hex(5)}"
+
+        def _record_lease(st: dict[str, Any]) -> None:
+            cur_l = {
+                k: v
+                for k, v in (st.get("active_leases") or {}).items()
+                if isinstance(v, dict) and float(v.get("expires_at_ts") or 0.0) > now_ts
+            }
+            cur_l[lease_id] = {
+                "parent_conversation_id": conv_id,
+                "tool_name": tool_name,
+                "created_at_ts": now_ts,
+                "expires_at_ts": now_ts + DEFAULT_LEASE_TTL_SECONDS,
+            }
+            st["active_leases"] = cur_l
+            st["delegations_count"] = int(st.get("delegations_count") or 0) + 1
+
+        mutate_state(project_root, _record_lease)
+        return protocol, True, ""
 
     is_mutating = (
         tool_name in FILE_WRITE_TOOLS
         or tool_name in CODE_EXEC_TOOLS
         or (tool_name in SHELL_TOOLS and not _is_readonly_shell_command(command_text))
     )
-
-    if is_exempt_40:
-        return protocol, True, ""
 
     if is_mutating and (
         state.get("shift_required")
@@ -845,33 +1022,16 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, bool, str]:
             f"from `{brand.STATE_DIR}/PASSPORT.md`."
         )
 
-    if not is_mutating or is_own_mcp:
+    if not is_mutating:
         return protocol, True, ""
 
-    # 4. Phase & Circuit-Breaker Enforcement
-    phase = str(state.get("phase") or "planning")
+    # 4. Phase, Per-Conversation Assignment & Circuit-Breaker Enforcement
     if phase == "halted_3_strikes":
         return protocol, False, (
             f"{brand.DISPLAY_NAME} 3-Strike Circuit Breaker tripped (`halted_3_strikes`). "
             f"All edits are locked. Wait for the human owner in Gate UI (`{brand.CLI_COMMAND} ui`)."
         )
 
-    if phase in READONLY_PHASES:
-        return protocol, False, (
-            f"{brand.DISPLAY_NAME} is in `{phase}` (Read-Only Reviewer mode). "
-            "Write, code-execution, and mutating shell tools are strictly forbidden."
-        )
-
-    if phase not in MUTATING_PHASES:
-        return protocol, False, (
-            f"{brand.DISPLAY_NAME} blocks edits during phase `{phase}`. "
-            "Call `propose_plan`, wait for human approval in the local browser Gate UI, "
-            "then call `start_task`."
-        )
-
-    # 5. Real Conversation/Session Isolation Lock (40% Handoff + Separate Fixer Context!)
-    conv_id = info["conversation_id"]
-    blocked_convs = set(state.get("blocked_conversation_ids") or [])
     if conv_id and conv_id in blocked_convs:
         return protocol, False, (
             f"{brand.DISPLAY_NAME} session isolation lock: this conversation already handed off "
@@ -879,12 +1039,46 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, bool, str]:
             f"`{brand.STATE_DIR}/PASSPORT.md`."
         )
 
-    if phase == "fixing":
-        impl_conv = state.get("implementer_conversation_id")
-        if conv_id and impl_conv and conv_id == impl_conv:
+    assignments = state.get("assignments") if isinstance(state.get("assignments"), dict) else {}
+    conv_assignment = assignments.get(conv_id) if conv_id else None
+
+    if isinstance(conv_assignment, dict):
+        assigned_role = str(conv_assignment.get("role") or "")
+        if bool(conv_assignment.get("read_only")):
             return protocol, False, (
-                f"{brand.DISPLAY_NAME} strict Fixer isolation: Fixer MUST run in a fresh unpolluted "
-                "context (new subagent or new chat), NOT the Implementer's conversation."
+                f"{brand.DISPLAY_NAME} per-session permission lock: conversation is bound to "
+                f"read-only role `{assigned_role}`. File writes and mutating commands are forbidden."
+            )
+        effective_phase_for_conv = "fixing" if assigned_role in {"fixer", "orca"} else "implementing"
+    else:
+        if phase in READONLY_PHASES:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} is in `{phase}` (Read-Only Reviewer mode). "
+                "Write, code-execution, and mutating shell tools are strictly forbidden."
+            )
+        if phase not in MUTATING_PHASES:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} blocks edits during phase `{phase}`. "
+                "Call `propose_plan`, wait for human approval in the local browser Gate UI, "
+                "then call `start_task`."
+            )
+        effective_phase_for_conv = phase
+
+    # 5. Fresh-Context Isolation Lock for Fixer / Orca (checks ALL prior implementer & failed fixer sessions!)
+    if effective_phase_for_conv == "fixing":
+        impl_convs = set(state.get("implementer_conversation_ids") or [])
+        if state.get("implementer_conversation_id"):
+            impl_convs.add(str(state["implementer_conversation_id"]))
+        failed_fixer_convs = set(state.get("fixer_conversation_ids") or [])
+        if conv_id and conv_id in impl_convs:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} strict Fixer/Orca isolation: must run in a fresh unpolluted "
+                "context (new subagent or new chat), NOT an Implementer conversation."
+            )
+        if conv_id and conv_id in failed_fixer_convs:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} strict Fixer/Orca isolation: previous failed Fixer session "
+                "cannot be reused. Open a fresh context."
             )
 
     # 6. Cryptographic HMAC Approval Verification
@@ -903,8 +1097,32 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, bool, str]:
             f"Human approval is required via Gate UI (`{brand.CLI_COMMAND} ui`)."
         )
 
-    # 7. Immediate Scope Enforcement (allowed_paths) on File Write/Edit AND Shell/Code Tools
-    allowed_paths = list((approval_env or {}).get("payload", {}).get("allowed_paths") or [])
+    # 6b. Optional Strict Terminal Mode Enforcement
+    strict_term = bool(
+        (approval_env or {}).get("payload", {}).get("strict_terminal_mode")
+        or plan.get("strict_terminal_mode")
+        or state.get("strict_terminal_mode")
+    )
+    if strict_term and tool_name in (SHELL_TOOLS | CODE_EXEC_TOOLS):
+        if tool_name in CODE_EXEC_TOOLS:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} strict_terminal_mode: `{tool_name}` is disabled. "
+                "Use structured file edit tools within allowed_paths."
+            )
+        approved_cmds = {c.strip() for c in (plan.get("verify_commands") or []) if c and c.strip()}
+        if command_text.strip() not in approved_cmds:
+            return protocol, False, (
+                f"{brand.DISPLAY_NAME} strict_terminal_mode: only read-only shell commands and "
+                f"approved verify_commands ({sorted(approved_cmds)}) are permitted."
+            )
+
+    # 7. Immediate Scope Enforcement (allowed_paths / per-assignment scoped_paths)
+    approved_paths = list((approval_env or {}).get("payload", {}).get("allowed_paths") or [])
+    scoped_paths = (
+        list(conv_assignment.get("scoped_paths") or approved_paths)
+        if isinstance(conv_assignment, dict)
+        else approved_paths
+    )
     if tool_name in FILE_WRITE_TOOLS and target_path:
         try:
             rel_path = normalize_rel_path(project_root, target_path)
@@ -912,36 +1130,40 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, bool, str]:
             return protocol, False, (
                 f"{brand.DISPLAY_NAME} scope lock: target file '{target_path}' is outside workspace root."
             )
-        if not matches_allowed_path(rel_path, allowed_paths):
+        if not matches_allowed_path(rel_path, scoped_paths):
             return protocol, False, (
                 f"{brand.DISPLAY_NAME} scope lock: '{rel_path}' is outside approved allowed_paths "
-                f"({allowed_paths}). Propose a revised plan if scope needs to expand."
+                f"({scoped_paths}). Propose a revised plan if scope needs to expand."
             )
     elif tool_name in (SHELL_TOOLS | CODE_EXEC_TOOLS) and command_text:
         shell_scope_err = _check_shell_write_scope(
-            project_root, command_text, allowed_paths, base_cwd=info["cwd"]
+            project_root, command_text, scoped_paths, base_cwd=info["cwd"]
         )
         if shell_scope_err:
             return protocol, False, shell_scope_err
 
-    # Record active/implementer conversation ID for fresh-context enforcement (locked!)
+    # Record active/implementer conversation IDs for fresh-context enforcement (locked!)
     if conv_id:
+        impl_list = list(state.get("implementer_conversation_ids") or [])
         need_update = (
             state.get("active_conversation_id") != conv_id
-            or (phase == "implementing" and not state.get("implementer_conversation_id"))
+            or (
+                effective_phase_for_conv == "implementing"
+                and (not state.get("implementer_conversation_id") or conv_id not in impl_list)
+            )
         )
         if need_update:
-            with file_lock(state_lock_path(project_root)):
-                fresh = load_state(project_root)
-                changed = False
-                if fresh.get("active_conversation_id") != conv_id:
-                    fresh["active_conversation_id"] = conv_id
-                    changed = True
-                if fresh.get("phase") == "implementing" and not fresh.get("implementer_conversation_id"):
-                    fresh["implementer_conversation_id"] = conv_id
-                    changed = True
-                if changed:
-                    save_state(project_root, fresh)
+            def _bind_conv(fresh: dict[str, Any]) -> None:
+                fresh["active_conversation_id"] = conv_id
+                if effective_phase_for_conv == "implementing":
+                    if not fresh.get("implementer_conversation_id"):
+                        fresh["implementer_conversation_id"] = conv_id
+                    cur_impls = list(fresh.get("implementer_conversation_ids") or [])
+                    if conv_id not in cur_impls:
+                        cur_impls.append(conv_id)
+                        fresh["implementer_conversation_ids"] = cur_impls[-30:]
+
+            mutate_state(project_root, _bind_conv)
 
     return protocol, True, ""
 

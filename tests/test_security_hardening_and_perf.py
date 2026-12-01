@@ -298,13 +298,21 @@ class TestSecurityHardeningAndPerf(unittest.TestCase):
 
     def test_presets_enforced_in_code_quick_fix_fast_and_balanced(self) -> None:
         disp = mcp_server.MCPDispatcher(default_root=self.project)
+        (self.project / "tests").mkdir(exist_ok=True)
+        (self.project / "tests" / "test_safe.py").write_text(
+            "import unittest\nfrom src import safe\n"
+            "class TSafe(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertIsInstance(safe.x, int)\n",
+            encoding="utf-8",
+        )
 
-        # 1. quick_fix: blocks reviewer/fixer, auto-delivers with 1 stamp & zero 2nd browser popup!
+        # 1a. quick_fix with SYNTAX_ONLY -> opens Gate UI (NEVER auto-delivers without real tests!)
         disp.call_tool(
             "propose_plan",
             {
-                "goal": "Quick typo fix",
-                "summary": "Small tweak in src/safe.py",
+                "goal": "Quick syntax-only tweak",
+                "summary": "Small tweak in src/safe.py without tests",
                 "allowed_paths": ["src/safe.py"],
                 "preset": "quick_fix",
             },
@@ -323,19 +331,50 @@ class TestSecurityHardeningAndPerf(unittest.TestCase):
         c1 = disp.call_tool("run_court")
         self.assertEqual(c1["verdict"], "SYNTAX_ONLY")
 
+        fin_qf_syntax = disp.call_tool("finalize_delivery")
+        self.assertTrue(fin_qf_syntax["ok"], fin_qf_syntax)
+        self.assertFalse(fin_qf_syntax["auto_delivered"])
+        self.assertEqual(fin_qf_syntax["phase"], "awaiting_delivery_approval")
+
+        # 1b. quick_fix with structured PASS + FULL_ENFORCEMENT -> auto-delivers with 1 human stamp!
+        hook_guard.evaluate_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.project),
+                "conversationId": "conv-qf-1",
+                "toolCall": {"name": "read_file", "args": {"Path": str(self.project / "src" / "safe.py")}},
+            }
+        )
+        disp.call_tool(
+            "propose_plan",
+            {
+                "goal": "Verified quick_fix",
+                "summary": "Tested tweak in src/safe.py",
+                "allowed_paths": ["src/safe.py"],
+                "verify_commands": [f'"{sys.executable}" -m unittest discover -s tests'],
+                "preset": "quick_fix",
+            },
+        )
+        gate_ui._apply_human_action(self.project, "approve_plan")
+        self.assertTrue(disp.call_tool("start_task", {"role": "implementer"})["ok"])
+        (self.project / "src" / "safe.py").write_text("x = 22\n", encoding="utf-8")
+        c_pass = disp.call_tool("run_court")
+        self.assertEqual(c_pass["verdict"], "PASS")
+
         fin_qf = disp.call_tool("finalize_delivery")
         self.assertTrue(fin_qf["ok"], fin_qf)
         self.assertTrue(fin_qf["auto_delivered"])
         self.assertEqual(fin_qf["phase"], "delivered")
         self.assertEqual(state.load_state(self.project)["phase"], "delivered")
 
-        # 2. fast: allows reviewer, blocks fixer, requires reviewer before delivery gate!
+        # 2. fast: allows reviewer, blocks fixer, requires signed submit_review before delivery gate!
         disp.call_tool(
             "propose_plan",
             {
                 "goal": "Fast preset feature",
                 "summary": "Edit src/safe.py",
                 "allowed_paths": ["src/safe.py"],
+                "verify_commands": [f'"{sys.executable}" -m unittest discover -s tests'],
                 "preset": "fast",
             },
         )
@@ -345,13 +384,24 @@ class TestSecurityHardeningAndPerf(unittest.TestCase):
         (self.project / "src" / "safe.py").write_text("x = 3\n", encoding="utf-8")
         disp.call_tool("run_court")
 
-        # Delivery MUST fail before reviewer runs
+        # Delivery MUST fail before reviewer submits signed review
         fin_no_rev = disp.call_tool("finalize_delivery")
         self.assertFalse(fin_no_rev["ok"])
-        self.assertIn("reviewer", fin_no_rev["error"].lower())
+        self.assertIn("review", fin_no_rev["error"].lower())
 
-        # After reviewer passes -> opens delivery gate (NOT auto-delivered)
-        self.assertTrue(disp.call_tool("start_task", {"role": "reviewer"})["ok"])
+        # After independent reviewer submits signed APPROVE -> opens delivery gate (NOT auto-delivered)
+        hook_guard.evaluate_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.project),
+                "conversationId": "conv-fast-rev",
+                "toolCall": {
+                    "name": f"mcp_{brand.MCP_SERVER_NAME}_submit_review",
+                    "args": {"verdict": "APPROVE", "summary": "Clean"},
+                },
+            }
+        )
+        self.assertTrue(disp.call_tool("submit_review", {"verdict": "APPROVE", "summary": "Clean"})["ok"])
         fin_fast = disp.call_tool("finalize_delivery")
         self.assertTrue(fin_fast["ok"], fin_fast)
         self.assertFalse(fin_fast["auto_delivered"])

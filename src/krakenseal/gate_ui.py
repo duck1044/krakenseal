@@ -1,7 +1,9 @@
-"""Detached localhost Gate UI server (127.0.0.1:0) with bilingual & user-controlled Simple/Technical view.
+"""Detached localhost Gate UI server (127.0.0.1:0) with CSP, Host/Origin defense, and Crew Dossier cards.
 
 Security design:
 - Bound strictly to 127.0.0.1:0 (loopback only, OS-picked free port).
+- Enforces strict Content-Security-Policy, Host header validation (DNS rebinding defense),
+  and Origin validation on POST /api/action.
 - Requires a user-private one-time cryptographic nonce (?token=...) stored outside the workspace.
 - Agents NEVER receive the nonce in MCP responses or workspace files.
 - Frontend UI assets live separately under `templates/ui/` (`gate.html`, `gate.css`, `gate.js`,
@@ -30,6 +32,7 @@ from typing import Any
 
 from . import brand
 from .court import last_court_path, verify_toctou
+from .crew import sanitize_state_for_agent
 from .paths import atomic_write_json, file_lock, get_state_dir, read_json, utc_now
 from .security import (
     get_or_refresh_active_nonce,
@@ -39,9 +42,10 @@ from .security import (
 from .state import (
     PRESETS,
     ROLES_REGISTRY,
+    _save_state_unlocked,
+    load_lessons,
     load_state,
     normalize_role,
-    save_state,
     state_lock_path,
 )
 from .timemachine import TimeMachine
@@ -49,9 +53,21 @@ from .timemachine import TimeMachine
 IDLE_SHUTDOWN_SECONDS = 1800  # 30 minutes
 UI_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates" / "ui"
 
+GATE_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
 # Strictly bind each human action to allowed nonce purposes (prevents cross-purpose token abuse)
 ACTION_ALLOWED_PURPOSES: dict[str, frozenset[str]] = {
     "approve_plan": frozenset({"plan"}),
+    "request_plan_audit": frozenset({"plan"}),
     "reject_plan": frozenset({"plan", "halt_resolution"}),
     "accept_delivery": frozenset({"delivery"}),
     "request_fixes": frozenset({"delivery"}),
@@ -60,7 +76,7 @@ ACTION_ALLOWED_PURPOSES: dict[str, frozenset[str]] = {
 }
 
 PLAN_BOUND_ACTIONS: frozenset[str] = frozenset(
-    {"approve_plan", "reject_plan", "accept_delivery", "request_fixes"}
+    {"approve_plan", "request_plan_audit", "reject_plan", "accept_delivery", "request_fixes"}
 )
 
 
@@ -100,7 +116,7 @@ def _current_gate_purpose_and_hash(state: dict[str, Any]) -> tuple[str, str]:
         return "halt_resolution", plan_hash
     if phase == "awaiting_delivery_approval":
         return "delivery", plan_hash
-    if phase == "awaiting_approval":
+    if phase in ("awaiting_approval", "awaiting_plan_audit"):
         return "plan", plan_hash
     return "status", plan_hash
 
@@ -113,6 +129,7 @@ def _apply_human_action(
     expected_plan_sha256: str | None = None,
     selected_roles: list[str] | None = None,
     agent_limit: int | None = None,
+    strict_terminal_mode: bool | None = None,
 ) -> dict[str, Any]:
     """Execute a human-authorized gate decision and persist signed state."""
     with file_lock(state_lock_path(project_root)):
@@ -131,6 +148,35 @@ def _apply_human_action(
                         f"Run `{brand.CLI_COMMAND} ui` to review the latest plan before approving."
                     ),
                 }
+
+        if action == "request_plan_audit":
+            if not plan:
+                return {"ok": False, "error": "No proposed plan to send for audit."}
+            roles = list(state.get("roles") or plan.get("roles") or PRESETS["balanced"])
+            if selected_roles is not None:
+                roles = []
+                for raw_r in selected_roles:
+                    norm = normalize_role(str(raw_r))
+                    if norm in ROLES_REGISTRY and norm not in roles:
+                        roles.append(norm)
+            if "manager" not in roles:
+                roles.insert(0, "manager")
+            if "consultants" not in roles:
+                roles.append("consultants")
+            state["roles"] = roles
+            state["preset"] = next(
+                (p_name for p_name, p_roles in PRESETS.items() if p_roles == roles),
+                "custom",
+            )
+            state["phase"] = "awaiting_plan_audit"
+            state["last_human_note"] = clean_note
+            _save_state_unlocked(project_root, state)
+            return {
+                "ok": True,
+                "action": action,
+                "phase": "awaiting_plan_audit",
+                "roles": roles,
+            }
 
         if action == "approve_plan":
             if not plan:
@@ -167,6 +213,28 @@ def _apply_human_action(
                 except (TypeError, ValueError):
                     return {"ok": False, "error": f"Invalid agent_limit: {agent_limit!r}"}
 
+            effective_strict_term = (
+                bool(strict_terminal_mode)
+                if strict_terminal_mode is not None
+                else bool(state.get("strict_terminal_mode") or plan.get("strict_terminal_mode"))
+            )
+
+            # Check if 3-Consultant board requested REVISE; require explicit human note if overriding REVISE!
+            cons_board = (state.get("role_outputs") or {}).get("consultants") or {}
+            if (
+                isinstance(cons_board, dict)
+                and cons_board.get("plan_sha256") == plan.get("plan_sha256")
+                and cons_board.get("board_verdict") == "REVISE"
+                and not clean_note
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        "The 3-Consultant Board recommended plan revisions (`REVISE`). "
+                        "Provide a brief override note in the Director's Note box to approve anyway, or click Reject."
+                    ),
+                }
+
             envelope = save_signed_approval(
                 project_root,
                 {
@@ -178,6 +246,7 @@ def _apply_human_action(
                     "preset": effective_preset,
                     "roles": effective_roles,
                     "agent_limit": effective_limit,
+                    "strict_terminal_mode": effective_strict_term,
                     "note": clean_note,
                 },
             )
@@ -187,8 +256,9 @@ def _apply_human_action(
             state["preset"] = effective_preset
             state["roles"] = effective_roles
             state["agent_limit"] = effective_limit
+            state["strict_terminal_mode"] = effective_strict_term
             state["last_human_note"] = clean_note
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
             return {
                 "ok": True,
                 "action": action,
@@ -197,6 +267,7 @@ def _apply_human_action(
                 "preset": effective_preset,
                 "roles": effective_roles,
                 "agent_limit": effective_limit,
+                "strict_terminal_mode": effective_strict_term,
             }
 
         if action == "reject_plan":
@@ -217,7 +288,7 @@ def _apply_human_action(
             state["phase"] = "planning"
             state["active_role"] = "manager"
             state["last_human_note"] = clean_note
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
             return {
                 "ok": True,
                 "action": action,
@@ -236,6 +307,7 @@ def _apply_human_action(
                     "decision": "approved",
                     "plan_sha256": plan.get("plan_sha256"),
                     "verdict": (receipt or {}).get("verdict"),
+                    "court_sha256": (receipt or {}).get("court_sha256"),
                     "note": clean_note,
                 },
             )
@@ -244,7 +316,7 @@ def _apply_human_action(
             state["active_role"] = "manager"
             state["shift_required"] = False
             state["last_human_note"] = clean_note
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
             return {
                 "ok": True,
                 "action": action,
@@ -258,7 +330,12 @@ def _apply_human_action(
             state["consecutive_failures"] = 0
             state["last_human_note"] = clean_note
             state["review_completed_court_ts"] = None
-            # Force fresh context for Fixer by clearing active conversation
+            # Supersede active writer assignments and force fresh context for Fixer
+            asgs = dict(state.get("assignments") or {})
+            for cid, abody in asgs.items():
+                if isinstance(abody, dict) and not abody.get("read_only") and abody.get("status") == "active":
+                    abody["status"] = "superseded"
+            state["assignments"] = asgs
             old_conv = state.get("active_conversation_id")
             if old_conv:
                 blocked = list(state.get("blocked_conversation_ids") or [])
@@ -266,28 +343,39 @@ def _apply_human_action(
                     blocked.append(str(old_conv))
                     state["blocked_conversation_ids"] = blocked[-50:]
             state["active_conversation_id"] = None
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
             return {"ok": True, "action": action, "phase": state["phase"]}
 
         if action == "reset_strikes":
             state["consecutive_failures"] = 0
+            state["fixer_attempts"] = 0
             state["phase"] = "fixing"
             # After 3 strikes, automatically escalate from Blue Shark (fixer) to Orca!
             roles = list(state.get("roles") or [])
             if "orca" not in roles:
                 roles.append("orca")
                 state["roles"] = roles
+            asgs = dict(state.get("assignments") or {})
+            for cid, abody in asgs.items():
+                if isinstance(abody, dict) and not abody.get("read_only") and abody.get("status") == "active":
+                    abody["status"] = "superseded"
+            state["assignments"] = asgs
             state["active_role"] = "orca"
             state["escalation_recommended"] = None
             state["last_human_note"] = clean_note
             state["active_conversation_id"] = None
             state["review_completed_court_ts"] = None
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
             return {"ok": True, "action": action, "phase": state["phase"], "active_role": "orca"}
 
         if action == "rollback":
             tm = TimeMachine(project_root)
-            target_id = snapshot_id or str(state.get("task_snapshot_id") or state.get("latest_snapshot_id") or "")
+            target_id = snapshot_id or str(
+                state.get("plan_baseline_snapshot_id")
+                or state.get("task_snapshot_id")
+                or state.get("latest_snapshot_id")
+                or ""
+            )
             if not target_id:
                 snaps = tm.list_snapshots()
                 if not snaps:
@@ -297,23 +385,31 @@ def _apply_human_action(
             state["phase"] = "planning"
             state["active_role"] = "manager"
             state["consecutive_failures"] = 0
+            state["fixer_attempts"] = 0
             state["shift_required"] = False
             state["active_approval_id"] = None
+            state["plan_baseline_snapshot_id"] = None
+            state["task_snapshot_id"] = None
+            state["assignments"] = {}
+            state["role_outputs"] = {}
+            state["contradiction_claims"] = {}
             state["review_completed_court_ts"] = None
             state["latest_snapshot_id"] = rb["safety_snapshot_id"]
             state["last_human_note"] = clean_note or f"Rolled back to {target_id}"
-            save_state(project_root, state)
+            _save_state_unlocked(project_root, state)
             return {"ok": True, "action": action, "rollback": rb, "phase": state["phase"]}
 
         return {"ok": False, "error": f"Unknown action: {action}"}
 
 
 def _collect_ui_context(project_root: Path) -> dict[str, Any]:
-    state = load_state(project_root)
+    raw_state = load_state(project_root)
+    state = sanitize_state_for_agent(raw_state)
     court_env = read_json(last_court_path(project_root)) or {}
     court_payload = court_env.get("payload") if isinstance(court_env, dict) else None
     tm = TimeMachine(project_root)
     snapshots = tm.list_snapshots()
+    lessons = load_lessons(project_root)[-5:]
     return {
         "brand_display": brand.DISPLAY_NAME,
         "brand_cli": brand.CLI_COMMAND,
@@ -321,6 +417,7 @@ def _collect_ui_context(project_root: Path) -> dict[str, Any]:
         "workspace_path": str(project_root.resolve()),
         "state": state,
         "court": court_payload,
+        "lessons": lessons,
         "snapshots": snapshots[-15:],
         "roles_catalog": ROLES_REGISTRY,
         "presets": PRESETS,
@@ -384,13 +481,37 @@ class GateRequestHandler(BaseHTTPRequestHandler):
     server: GateHTTPServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Silence noisy stdout/stderr logs so agents or terminals stay clean
         return
+
+    def _is_valid_loopback_host(self) -> bool:
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if not raw_host:
+            return True
+        port = self.server.server_port
+        allowed = {
+            "127.0.0.1",
+            "localhost",
+            f"127.0.0.1:{port}",
+            f"localhost:{port}",
+        }
+        return raw_host in allowed
+
+    def _is_valid_origin(self) -> bool:
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if not origin:
+            return True
+        port = self.server.server_port
+        allowed_origins = {
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        }
+        return origin in allowed_origins
 
     def _send_html(self, status: int, body: str) -> None:
         raw = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", GATE_CSP)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -412,6 +533,10 @@ class GateRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self.server.last_activity = time.monotonic()
+        if not self._is_valid_loopback_host():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Forbidden Host header (DNS rebinding guard)."})
+            return
+
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "app": brand.APP_NAME})
@@ -431,6 +556,13 @@ class GateRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self.server.last_activity = time.monotonic()
+        if not self._is_valid_loopback_host() or not self._is_valid_origin():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Forbidden Host or Origin header (loopback origin required)."},
+            )
+            return
+
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/api/action":
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
@@ -453,6 +585,8 @@ class GateRequestHandler(BaseHTTPRequestHandler):
         selected_roles = [str(r) for r in raw_roles] if isinstance(raw_roles, list) else None
         raw_limit = body.get("agent_limit")
         agent_limit = raw_limit if raw_limit is not None else None
+        raw_strict_term = body.get("strict_terminal_mode")
+        strict_terminal_mode = bool(raw_strict_term) if raw_strict_term is not None else None
 
         allowed_purposes = ACTION_ALLOWED_PURPOSES.get(action)
         if allowed_purposes is None:
@@ -508,9 +642,9 @@ class GateRequestHandler(BaseHTTPRequestHandler):
                 expected_plan_sha256=effective_expected_hash,
                 selected_roles=selected_roles,
                 agent_limit=agent_limit,
+                strict_terminal_mode=strict_terminal_mode,
             )
             if result.get("ok"):
-                # Consume nonce ONLY after the authorized action succeeds
                 validate_nonce(self.server.project_root, token, consume=True)
                 self._send_json(HTTPStatus.OK, result)
             elif result.get("conflict"):
@@ -597,7 +731,6 @@ def ensure_ui_server_running(project_root: Path, idle_timeout: int = IDLE_SHUTDO
     while time.monotonic() < deadline:
         port = get_running_ui_port(project_root)
         if port:
-            # Intentionally detached daemon process: avoid noisy GC ResourceWarning on exit
             proc._child_created = False  # type: ignore[attr-defined]
             return port
         rc = proc.poll()
@@ -660,7 +793,6 @@ def launch_gate_for_agent(project_root: Path, purpose: str, payload_hash: str) -
             opened = bool(webbrowser.open(url, new=2))
         except Exception:
             opened = False
-    # CRITICAL: NEVER include `token` or `url` in the returned dictionary!
     return {
         "ui_running": True,
         "browser_opened": opened,
