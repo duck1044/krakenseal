@@ -1,0 +1,46 @@
+name: Feature request
+description: Propose a capability or a change in behavior
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that the current version makes hard or impossible?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should the tool do instead? Concrete behavior beats general direction.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Approval gate / Gate UI
+        - Hook guard
+        - Evidence Court
+        - Time Machine / snapshots
+        - MCP server
+        - CLI
+        - Agent integrations
+        - Documentation
+    validations:
+      required: true
+  - type: checkboxes
+    id: guardrails
+    attributes:
+      label: Guardrail check
+      options:
+        - label: This proposal does not weaken an existing approval or guard check
+          required: true
